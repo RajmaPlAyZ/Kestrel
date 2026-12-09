@@ -4,18 +4,20 @@ import { open } from '@tauri-apps/plugin-dialog'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
 import {
-  ArrowUpRight, ChevronDown, ChevronRight, Code2, FilePlus2, FolderOpen,
-  FolderPlus, Home, LayoutPanelLeft, PanelLeftClose, PanelLeftOpen, Plus,
-  RefreshCw, Send, Settings2, SquareTerminal, Terminal, Trash2, X,
+  ChevronDown, ChevronRight, Code2, FilePlus2, FolderOpen,
+  FolderPlus, GitBranch, Home, LayoutPanelLeft, PanelLeftClose, PanelLeftOpen, Plus,
+  RefreshCw, Send, SquareTerminal, Terminal, Trash2, X,
 } from 'lucide-react'
 import logo from './assets/kestrel.png'
 import { disposeModel, modelLanguage, modelPath } from './editor'
 import { Explorer, FileIcon, type Entry } from './Explorer'
 import { TerminalPane, type TerminalStatus } from './TerminalPane'
 import { AgentSettings, availableAgents, loadAgentPreferences, storeAgentPreferences, type Agent, type AgentPreferences, type Launch } from './AgentSettings'
+import { Dropdown, type MenuEntry } from './Dropdown'
+import { CloneProject, chooseInstallers, type Installer } from './ProjectActions'
 
 const modes = [
-  { id: 'split', title: 'Split Workbench', label: 'Split 58/42', icon: LayoutPanelLeft },
+  { id: 'split', title: 'Split Workbench', label: 'Split', icon: LayoutPanelLeft },
   { id: 'agents', title: 'Agents', label: 'Agents', icon: SquareTerminal },
   { id: 'code', title: 'Code Editor', label: 'Code', icon: Code2 },
   { id: 'cli', title: 'CLI Terminal', label: 'CLI', icon: Terminal },
@@ -64,7 +66,12 @@ export function App() {
   const [name, setName] = useState('')
   const [menu, setMenu] = useState<{ entry: Entry; x: number; y: number } | null>(null)
   const [recents, setRecents] = useState(loadRecents)
-  const [agentListOpen, setAgentListOpen] = useState(false)
+  const [dropdown, setDropdown] = useState<string | null>(null)
+  const [showClone, setShowClone] = useState(false)
+  const [cloning, setCloning] = useState(false)
+  const [cleanup, setCleanup] = useState<Installer[]>([])
+  const [deletingInstallers, setDeletingInstallers] = useState(false)
+  const [showShortcuts, setShowShortcuts] = useState(false)
   const [preferences, setPreferences] = useState(loadAgentPreferences)
   const [settings, setSettings] = useState<'agents' | 'connections' | null>(null)
   const [agentTabs, setAgentTabs] = useState<AgentTab[]>([])
@@ -154,10 +161,28 @@ export function App() {
     }
   }
 
-  function forgetRecent(path: string) {
-    const next = recents.filter(item => item !== path)
-    setRecents(next)
-    localStorage.setItem(recentKey, JSON.stringify(next))
+  async function pickPreviousVersions() {
+    try { setCleanup(await chooseInstallers()) }
+    catch (error) { report(String(error), true) }
+  }
+
+  async function deletePreviousVersions() {
+    if (deletingInstallers) return
+    setDeletingInstallers(true)
+    const failed: Installer[] = []
+    let problem = ''
+    for (const installer of cleanup) {
+      try { await invoke('delete_installer', { path: installer.path }) }
+      catch (error) {
+        failed.push(installer)
+        problem ||= String(error)
+      }
+    }
+    const removed = cleanup.length - failed.length
+    setCleanup(failed)
+    setDeletingInstallers(false)
+    if (problem) report(problem, true)
+    else report(removed === 1 ? 'Deleted 1 installer' : 'Deleted ' + removed + ' installers')
   }
 
   async function openFile(path: string, location?: Location, label = basename(path)) {
@@ -358,8 +383,18 @@ export function App() {
 
   useEffect(() => {
     const shortcuts = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setMenu(null); setDialog(null); setSettings(null); return }
-      if (settings || dialog) return
+      if (event.key === 'Escape') {
+        if (event.target instanceof Element && event.target.closest('[role="menu"]')) return
+        setDropdown(null)
+        setMenu(null)
+        setDialog(null)
+        setSettings(null)
+        setShowShortcuts(false)
+        if (!cloning) setShowClone(false)
+        if (!deletingInstallers) setCleanup([])
+        return
+      }
+      if (settings || dialog || showClone || cleanup.length || showShortcuts) return
       if (!event.ctrlKey || event.metaKey || event.shiftKey) return
       const key = event.key.toLowerCase()
       const nextMode = Number(key) >= 1 && Number(key) <= 4 ? modes[Number(key) - 1] : undefined
@@ -398,30 +433,66 @@ export function App() {
     if (event.key === 'Escape') setDialog(null)
   }
 
-  return <div className="app-shell" onClick={() => menu && setMenu(null)}>
-    <aside className={'sidebar' + (sidebar ? '' : ' sidebar-hidden')} aria-label="Workbench sidebar" inert={!sidebar}>
+  async function edit(command: string) {
+    const instance = editorRef.current
+    if (!instance || !activeFile || !showEditor) return
+    instance.focus()
+    try {
+      if (command === 'undo' || command === 'redo') instance.trigger('menu', command, null)
+      else await instance.getAction(command)?.run()
+    } catch (error) { report(String(error), true) }
+  }
+
+  const launchOptions: MenuEntry[][] = [
+    [...availableAgents(preferences).map(agent => ({ label: agent.name, select: () => launch(agent) })),
+      { label: 'Agent shell', disabled: status.agents !== 'ready', select: () => void launchShell() }],
+    [{ label: 'Configure launchers…', select: () => setSettings('agents') }],
+  ]
+  const menus: { label: string; groups: MenuEntry[][] }[] = [
+    { label: 'File', groups: [
+      [{ label: 'Open project…', select: () => void pickWorkspace() },
+        { label: 'Git clone…', select: () => setShowClone(true) },
+        { label: 'Delete previous versions…', select: () => void pickPreviousVersions() }],
+      recents.slice(0, 5).map(path => ({ label: 'Open recent: ' + basename(path), select: () => openRecent(path) })),
+      [{ label: 'New file…', disabled: !root || showHome, select: () => requestCreate('file') },
+        { label: 'Save file', detail: 'Ctrl+S', disabled: !activeFile || !showEditor, select: () => void saveFile() },
+        { label: 'Close file', disabled: !activeFile || !showEditor, select: () => { if (activeFile) closeFile(activeFile.path) } }],
+    ] },
+    { label: 'Edit', groups: [
+      [['Undo', 'Ctrl+Z', 'undo'], ['Redo', 'Ctrl+Y', 'redo']],
+      [['Cut', 'Ctrl+X', 'editor.action.clipboardCutAction'], ['Copy', 'Ctrl+C', 'editor.action.clipboardCopyAction'], ['Paste', 'Ctrl+V', 'editor.action.clipboardPasteAction']],
+      [['Find', 'Ctrl+F', 'actions.find'], ['Select all', 'Ctrl+A', 'editor.action.selectAll']],
+    ].map(group => group.map(([label, detail, command]) => ({ label, detail, disabled: !activeFile || !showEditor, select: () => void edit(command) }))) },
+    { label: 'View', groups: [
+      [{ label: 'Home', select: () => setMode('home') },
+        { label: sidebar ? 'Hide sidebar' : 'Show sidebar', detail: 'Ctrl+B', disabled: showHome, select: () => setSidebar(!sidebar) }],
+      modes.map(({ id, title }, index) => ({ label: title, detail: 'Ctrl+' + (index + 1), disabled: !root && (id !== 'code' || !activeFile), select: () => setMode(id) })),
+      [{ label: 'Agent settings…', select: () => setSettings('connections') },
+        { label: 'Edit runtime config', select: () => void openConfig() }],
+    ] },
+    { label: 'Help', groups: [[
+      { label: 'Keyboard shortcuts', select: () => setShowShortcuts(true) },
+      { label: 'Kestrel on GitHub', select: () => void invoke('open_web_link', { url: 'https://github.com/RajmaPlAyZ/Kestrel' }).catch(error => report(String(error), true)) },
+    ]] },
+  ]
+
+  return <div className="desktop-frame" onClick={event => {
+    if (menu) setMenu(null)
+    if (dropdown && event.target instanceof Element && !event.target.closest('[data-dropdown]')) setDropdown(null)
+  }}>
+    <header className="desktop-menu">
+      <img className="desktop-icon" src={logo} alt="" />
+      <nav aria-label="Application menu">
+        {menus.map(({ label, groups }) => <Dropdown key={label} label={label} groups={groups}
+          expanded={dropdown === label} change={open => setDropdown(open ? label : null)}>{label}</Dropdown>)}
+      </nav>
+    </header>
+    <div className="app-shell">
+    <aside className="sidebar" aria-label="Workbench sidebar" hidden={!sidebar || showHome}>
       <div className="brand">
-        <div className="brand-mark"><img src={logo} alt="" /></div>
-        <span>Kestrel</span>
+        <button className="side-row" onClick={() => setMode('home')}><Home size={16} /> Home</button>
         <button className="icon-button brand-toggle" title="Hide sidebar (Ctrl+B)" aria-label="Hide sidebar" onClick={() => setSidebar(false)}><PanelLeftClose size={17} /></button>
       </div>
-      <nav className="sidebar-nav" aria-label="Project navigation">
-        <button className={'side-row' + (mode === 'home' ? ' selected' : '')} onClick={() => setMode('home')} aria-current={mode === 'home' ? 'page' : undefined}><Home size={16} /> Home</button>
-        <button className="side-row" onClick={() => void pickWorkspace()}><FolderOpen size={16} /> Open folder</button>
-      </nav>
-      <section className="sidebar-section launch-section">
-        <div className="section-bar">
-          <button className="section-toggle" onClick={() => setAgentListOpen(current => !current)} aria-expanded={agentListOpen}>
-            {agentListOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<h2>Quick launch</h2>
-          </button>
-          <button className="icon-button" title="Configure agents" aria-label="Configure agents" onClick={() => setSettings('agents')}><Plus size={15} /></button>
-        </div>
-        {agentListOpen && <div className="launch-list">
-          {availableAgents(preferences).map(agent => <button key={agent.id} className="side-row launch-row" onClick={() => launch(agent)}
-            disabled={!root}><SquareTerminal size={15} /><span className="truncate">{agent.name}</span><Plus size={13} className="launch-plus" /></button>)}
-          <button className="side-row launch-row" onClick={() => void launchShell()} disabled={!root || status.agents !== 'ready'}><Terminal size={15} /> Agent shell</button>
-        </div>}
-      </section>
       <section className="sidebar-section explorer-section">
         <div className="explorer-header">
           <button className="section-toggle" onClick={() => setExplorer(current => !current)} aria-expanded={explorer}>
@@ -443,19 +514,17 @@ export function App() {
       </section>
       <section className="sidebar-section actions-section">
         <button className="side-row" title="Send selection (Ctrl+Alt+H)" onClick={() => void sendSelection()} disabled={!activeFile || activeStatus !== 'ready'}><Send size={15} /><span>Send selection</span></button>
-        <button className="side-row" onClick={() => setSettings('connections')}><Settings2 size={15} /><span>Agent settings</span></button>
-        <button className="side-row" onClick={() => void openConfig()}><Code2 size={15} /><span>Edit runtime config</span></button>
       </section>
     </aside>
     <main className="workbench">
-      <header className="workbench-header">
+      <header className="workbench-header" hidden={showHome}>
         {!sidebar && <button className="icon-button show-sidebar" title="Show sidebar (Ctrl+B)" aria-label="Show sidebar" onClick={() => setSidebar(true)}><PanelLeftOpen size={19} /></button>}
-        {mode === 'home' ? <span className="header-title">Home</span> : <nav className="mode-tabs" aria-label="View">
+        <nav className="mode-tabs" aria-label="View">
           {modes.map(({ id, label, icon: Icon }, index) => <button key={id} className={'mode-tab' + (id === mode ? ' active' : '')}
             title={label + ' (Ctrl+' + (index + 1) + ')'} aria-current={id === mode ? 'page' : undefined} onClick={() => setMode(id)}>
             <Icon size={15} />{label}
           </button>)}
-        </nav>}
+        </nav>
         {root && mode !== 'home' && <span className="header-project truncate" title={root}>{basename(root)}</span>}
       </header>
       {files.length > 0 && mode !== 'home' && <div className="file-tabs" aria-label="Open files">
@@ -465,22 +534,11 @@ export function App() {
         </div>)}
       </div>}
       <div className={'canvas ' + (mode === 'split' && root ? 'split-layout' : '')}>
-        {showHome && <div className="home-page">
-          <div className="home-content">
-            <div className="home-heading">
-              <h1>Projects</h1>
-              <button className="button primary" onClick={() => void pickWorkspace()}><FolderOpen size={16} /> Open folder</button>
-            </div>
-            <h2>Recent projects</h2>
-            {recents.length ? <ul className="recent-list">{recents.map(path => <li key={path}>
-              <button className="recent-project" onClick={() => openRecent(path)}>
-                <FolderOpen size={17} /><span><strong>{basename(path)}</strong><small className="truncate">{path}</small></span>
-                <ArrowUpRight size={15} className="recent-arrow" />
-              </button>
-              <button className="icon-button forget-project" aria-label={'Remove ' + basename(path) + ' from recent projects'} onClick={() => forgetRecent(path)}><X size={15} /></button>
-            </li>)}</ul> : <p className="home-empty">No recent projects.</p>}
-          </div>
-        </div>}
+        {showHome && <nav className="home-actions" aria-label="Project actions">
+          <button className="home-action home-action-primary" onClick={() => void pickWorkspace()}><FolderOpen size={20} /> Open project</button>
+          <button className="home-action" onClick={() => setShowClone(true)}><GitBranch size={20} /> Git clone</button>
+          <button className="home-action" onClick={() => void pickPreviousVersions()}><Trash2 size={19} /> Delete previous versions</button>
+        </nav>}
         <section className="pane agents-pane" hidden={!showAgents}>
           <div className="agent-tab-bar">
             <div className="agent-tabs" aria-label="Agent terminals">
@@ -490,6 +548,8 @@ export function App() {
                 <button className="icon-button agent-tab-close" aria-label={'Close ' + launch.name + ' tab'} onClick={() => closeAgent(sessionId)}><X size={13} /></button>
               </div>)}
             </div>
+            <Dropdown label="Quick launch" className="launch-dropdown" groups={launchOptions}
+              expanded={dropdown === 'launch'} change={open => setDropdown(open ? 'launch' : null)}><Plus size={17} /></Dropdown>
             <div className="pane-state" title={statusLabels[activeStatus]}><span className={'status-dot ' + activeStatus} /><span>{statusLabels[activeStatus]}</span></div>
           </div>
           <div className="terminal-view" hidden={activeAgent !== 'agents'}>
@@ -520,6 +580,7 @@ export function App() {
         </section>
       </div>
     </main>
+    </div>
     {toast && <div className={'toast' + (toast.error ? ' error' : '')} role={toast.error ? 'alert' : 'status'}>
       {toast.text}<button className="icon-button" aria-label="Dismiss notification" onClick={() => setToast(null)}><X size={15} /></button>
     </div>}
@@ -543,6 +604,30 @@ export function App() {
       </form>
     </div>}
     {settings && <AgentSettings preferences={preferences} tab={settings} onSave={savePreferences} onClose={() => setSettings(null)} />}
+    {showClone && <CloneProject close={() => setShowClone(false)} onBusy={setCloning} done={path => { setShowClone(false); openRecent(path) }} />}
+    {cleanup.length > 0 && <div className="dialog-backdrop">
+      <section className="dialog project-dialog" role="dialog" aria-modal="true" aria-labelledby="cleanup-title">
+        <h2 id="cleanup-title">Delete previous versions?</h2>
+        <p>These installer files will be permanently deleted. Installed apps and project files stay in place.</p>
+        <ul className="installer-list">{cleanup.map(item => <li key={item.path} title={item.path}>{item.name}</li>)}</ul>
+        <div className="dialog-actions">
+          <button autoFocus className="button" disabled={deletingInstallers} onClick={() => setCleanup([])}>Cancel</button>
+          <button className="button danger" disabled={deletingInstallers} onClick={() => void deletePreviousVersions()}>{deletingInstallers ? 'Deleting…' : 'Delete installers'}</button>
+        </div>
+      </section>
+    </div>}
+    {showShortcuts && <div className="dialog-backdrop">
+      <section className="dialog project-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+        <dl className="shortcut-list">
+          {modes.map(({ id, title }, index) => <div key={id}><dt>{title}</dt><dd><kbd>Ctrl+{index + 1}</kbd></dd></div>)}
+          <div><dt>Toggle sidebar</dt><dd><kbd>Ctrl+B</kbd></dd></div>
+          <div><dt>Save file</dt><dd><kbd>Ctrl+S</kbd></dd></div>
+          <div><dt>Send selection to agent</dt><dd><kbd>Ctrl+Alt+H</kbd></dd></div>
+        </dl>
+        <div className="dialog-actions"><button autoFocus className="button" onClick={() => setShowShortcuts(false)}>Close</button></div>
+      </section>
+    </div>}
   </div>
 }
 

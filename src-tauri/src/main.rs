@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
+mod project_actions;
 mod pty;
 mod workspace;
 
@@ -117,6 +118,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             open_web_link,
+            project_actions::clone_project,
+            project_actions::inspect_installers,
+            project_actions::delete_installer,
             pty::spawn_pty_session,
             pty::close_pty_session,
             pty::write_pty_session,

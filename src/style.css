@@ -271,3 +271,39 @@ kbd { color: #99a6c0; font-size: 10px; font-family: "Cascadia Code", Consolas, m
 .mcp-row { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 2px 9px; background: #272931; border-radius: 6px; }
 .mcp-row small { margin-left: 6px; color: var(--muted); }
 .setting-error { margin: 0; color: #ffc0cb; }
+
+.desktop-frame { width: 100%; height: 100%; display: flex; flex-direction: column; background: var(--canvas); }
+.desktop-frame .app-shell { flex: 1; height: auto; min-height: 0; }
+.desktop-menu { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 3px 12px; border-bottom: 1px solid var(--line); background: #1b1c20; }
+.desktop-icon { width: 22px; height: 22px; border-radius: 5px; }
+.desktop-menu nav { display: flex; align-items: center; gap: 2px; }
+.dropdown { flex: none; }
+.dropdown-trigger { display: inline-flex; justify-content: center; align-items: center; min-height: 28px; padding: 4px 9px; border-radius: 5px; color: #d8d9e0; font-size: 12px; line-height: 1.2; }
+.dropdown-trigger:hover, .dropdown-trigger[aria-expanded="true"] { background: #32343c; color: #f7f7fa; }
+.dropdown-panel { position: fixed; z-index: 10; width: max-content; min-width: 210px; max-width: min(310px, calc(100vw - 16px)); overflow-y: auto; border: 1px solid #3a3c46; border-radius: 8px; background: #24262d; padding: 4px; box-shadow: 0 14px 36px #0007; }
+.dropdown-group + .dropdown-group { border-top: 1px solid #3a3c46; margin-top: 4px; padding-top: 4px; }
+.dropdown-group button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 31px; padding: 5px 8px; gap: 24px; border-radius: 5px; color: #e5e6eb; font-size: 13px; text-align: left; white-space: nowrap; }
+.dropdown-group button:hover:not(:disabled), .dropdown-group button:focus-visible { background: #373946; }
+.dropdown-group kbd { flex: none; color: #aaadba; }
+.brand { min-height: 51px; gap: 5px; padding: 7px 12px; }
+.brand .side-row { font-size: 13px; font-weight: 500; }
+.sidebar { flex-basis: 236px; }
+.workbench-header { min-height: 47px; gap: 8px; }
+.agent-tabs { flex: 0 1 auto; }
+.launch-dropdown .dropdown-trigger { width: 29px; min-height: 27px; padding: 0; }
+.agent-tab-bar .pane-state { margin-left: auto; }
+.home-actions { min-height: 0; display: grid; align-content: center; justify-items: center; grid-template-columns: 1fr; gap: 10px; padding: 32px 18px; overflow-y: auto; }
+.home-action { display: flex; align-items: center; gap: 12px; width: min(285px, 100%); min-height: 51px; padding: 11px 16px; border: 1px solid #383a45; border-radius: 9px; background: #22242a; color: #e8e9ef; font-size: 14px; font-weight: 560; text-align: left; }
+.home-action svg { flex: none; color: #bbbed4; }
+.home-action:hover { border-color: #535669; background: #2c2e37; }
+.home-action-primary { border-color: #525882; background: #343957; }
+.home-action-primary:hover { border-color: #777eb2; background: #43496e; }
+.home-action-primary svg { color: #d7daff; }
+.project-dialog { width: min(490px, 90vw); }
+.project-dialog-error { color: #ffb7c4 !important; overflow-wrap: anywhere; }
+.installer-list { list-style: none; padding: 8px 11px; margin: 0; border: 1px solid var(--line); border-radius: 6px; background: #17181d; overflow-y: auto; max-height: 170px; }
+.installer-list li { padding: 4px 0; overflow-wrap: anywhere; }
+.danger { background: #682f3d; border-color: #8d4554; color: #fff0f1; }
+.danger:hover:not(:disabled) { background: #814052; border-color: #ac5b6c; }
+.shortcut-list { display: grid; gap: 7px; }
+.shortcut-list > div { display: flex; justify-content: space-between; gap: 14px; align-items: center; }
