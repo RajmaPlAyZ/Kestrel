@@ -1,0 +1,29 @@
+onboarding = false
+
+[ui]
+tab_bar_position = "top"
+
+[keys]
+prefix = "f12"
+
+[update]
+version_check = false
+manifest_check = false
+
+# Kestrel's terminal resolves file:line links and opens the local editor.
+
+[[custom_agents]]
+name = "claude"
+bin = "claude"
+
+[[custom_agents]]
+name = "opencode"
+bin = "opencode"
+
+[[custom_agents]]
+name = "codex"
+bin = "codex"
+
+[[custom_agents]]
+name = "antigravity-cli"
+bin = "antigravity-cli"
