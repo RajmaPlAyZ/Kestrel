@@ -107,7 +107,6 @@ enum Launch {
     Shell,
     Runtime,
     Agent(String),
-    DebugAgent(String, String),
     Managed(&'static str),
 }
 
@@ -151,9 +150,7 @@ enum Message {
     InstallAgentConfirmed(String, bool),
     AgentInstalled(String, Result<(), String>),
     DebugStop(usize),
-    DebugTarget(String),
     SendDebug,
-    RuntimeDebugFinished(PathBuf, u64, String, String, Result<bool, String>),
     HotReload,
     EditorHovered(bool),
     EditorPan(iced::mouse::ScrollDelta),
@@ -245,7 +242,6 @@ enum Message {
     Notice(&'static str),
     /// Inject a debug payload via bracketed-paste into the terminal with the
     /// given session id, after the agent has had time to start.
-    PasteDebug(u64, String),
     Escape,
 }
 
@@ -314,8 +310,6 @@ struct App {
     discovered_agents: Vec<agents::DetectedAgent>,
     scanning_agents: bool,
     installing_agent: Option<String>,
-    debug_agent: Option<String>,
-    debug_in_flight: Option<u64>,
     editor_terminal: bool,
     history: Vec<PathBuf>,
     history_index: Option<usize>,
@@ -392,8 +386,6 @@ impl Default for App {
             discovered_agents: Vec::new(),
             scanning_agents: false,
             installing_agent: None,
-            debug_agent: None,
-            debug_in_flight: None,
             editor_terminal: false,
             history: Vec::new(),
             history_index: None,
@@ -633,13 +625,6 @@ impl App {
                 self.scanning_agents = false;
                 self.agent_paths = discovery.paths;
                 self.discovered_agents = discovery.found;
-                if self.debug_agent.is_none() {
-                    self.debug_agent = self
-                        .agent_launchers()
-                        .into_iter()
-                        .find(|(id, _)| self.agent_paths.get(id).is_some_and(Option::is_some))
-                        .map(|(id, _)| id);
-                }
             }
             Message::InstallAgent(id) => {
                 if self.installing_agent.is_some() {
@@ -702,91 +687,18 @@ impl App {
                     };
                 }
             }
-            Message::DebugTarget(id) => self.debug_agent = Some(id),
             Message::SendDebug => {
-                if self.debug_in_flight.is_some() {
-                    return Task::none();
-                }
                 let Some(file) = self.active_file() else {
                     return Task::none();
                 };
-                let payload = match file.debug_request() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.notice = e;
+                let payload = match file.debug_text() {
+                    Ok(text) => text,
+                    Err(error) => {
+                        self.notice = error.into();
                         return Task::none();
                     }
                 };
-                let Some(agent) = self.debug_agent.clone() else {
-                    self.notice = "Choose an agent in the editor's debug toolbar".into();
-                    self.sidebar = true;
-                    self.sidebar_page = SidebarPage::Runtime;
-                    return Task::none();
-                };
-                let direct_is_active = self.terminals.iter().any(|session| {
-                    Some(session.id) == self.active
-                        && !session.ended
-                        && session.agent.as_deref() == Some(agent.as_str())
-                });
-                // Agents that accept a prompt via CLI args (claude, codex,
-                // opencode, gemini) can be launched fresh with the payload.
-                // All other agents (custom, antigravity-cli, kiro-cli, …)
-                // must receive the payload via bracketed-paste into their
-                // running terminal — go straight to send_debug_direct.
-                let can_inject_via_args = agents::Launch::accepts_prompt_arg(&agent);
-                let runtime_session = self.terminals.iter().find(|s| s.runtime && !s.ended);
-                if can_inject_via_args
-                    && !direct_is_active
-                    && let (Some(project), Some(runtime), Some(session)) =
-                        (self.project.clone(), self.runtime.as_ref(), runtime_session)
-                {
-                    let client = runtime::RuntimeClient::new(runtime, &project);
-                    let id = session.id;
-                    self.debug_in_flight = Some(id);
-                    self.notice = "Sending debug request…".into();
-                    let target = self
-                        .agent_request(&agent)
-                        .ok()
-                        .and_then(|request| request.family(&agent))
-                        .unwrap_or_else(|| agents::agent_family(&agent));
-                    return Task::perform(
-                        async move {
-                            let prompt = payload.clone();
-                            let result = tokio::task::spawn_blocking(move || {
-                                client.send_debug(&target, &prompt)
-                            })
-                            .await
-                            .unwrap_or_else(|error| Err(error.to_string()));
-                            (project, id, agent, payload, result)
-                        },
-                        |(project, id, agent, payload, result)| {
-                            Message::RuntimeDebugFinished(project, id, agent, payload, result)
-                        },
-                    );
-                }
-                return self.send_debug_direct(agent, payload);
-            }
-            Message::RuntimeDebugFinished(project, id, agent, payload, result) => {
-                if self.debug_in_flight != Some(id) {
-                    return Task::none();
-                }
-                self.debug_in_flight = None;
-                if self.project.as_ref() != Some(&project)
-                    || !self
-                        .terminals
-                        .iter()
-                        .any(|session| session.id == id && !session.ended)
-                {
-                    return Task::none();
-                }
-                match result {
-                    Ok(true) => {
-                        self.notice = "Debug request sent to the Runtime agent.".into();
-                        return self.update(Message::SelectTerminal(id));
-                    }
-                    Ok(false) => return self.send_debug_direct(agent, payload),
-                    Err(error) => self.notice = error,
-                }
+                return self.paste_into_terminal(&payload, "Debug code");
             }
             Message::HotReload => {
                 if let Some(file) = self.active_file_mut()
@@ -1134,25 +1046,6 @@ impl App {
                 self.notice = notice.into();
                 self.menu = None;
             }
-            Message::PasteDebug(target_id, payload) => {
-                // Bracketed-paste injection for agents that don't accept CLI
-                // args (antigravity-cli, kiro-cli, custom agents, etc.).
-                // We wait for the terminal to be alive and try up to ~5s.
-                if let Some(session) = self
-                    .terminals
-                    .iter_mut()
-                    .find(|s| s.id == target_id && !s.ended)
-                {
-                    let clean = runtime::terminal_text(&payload);
-                    session.terminal.handle(iced_term::Command::ProxyToBackend(
-                        iced_term::BackendCommand::Write(
-                            format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
-                        ),
-                    ));
-                    self.notice = format!("Debug request sent to {}", session.title);
-                }
-                // If the session already ended or was never created, nothing to do.
-            }
             Message::OpenProject => {
                 self.menu = None;
                 return Task::perform(
@@ -1251,7 +1144,6 @@ impl App {
                     self.layout = Layout::Split;
                     self.tree = tree;
                     self.recent_changes.clear();
-                    self.debug_in_flight = None;
                     self.history.clear();
                     self.history_index = None;
                     self.sidebar_page = SidebarPage::Files;
@@ -1775,7 +1667,7 @@ impl App {
             }
             Message::Launch(launch) => {
                 self.menu = None;
-                if let Launch::Agent(id) | Launch::DebugAgent(id, _) = &launch {
+                if let Launch::Agent(id) = &launch {
                     match self.agent_paths.get(id) {
                         Some(None) => return self.update(Message::InstallAgent(id.clone())),
                         None => {
@@ -1862,11 +1754,7 @@ impl App {
         let launch_request = launch.clone();
         let is_runtime = matches!(launch, Launch::Runtime);
         let agent = match &launch {
-            Launch::Agent(id) | Launch::DebugAgent(id, _) => Some(id.clone()),
-            _ => None,
-        };
-        let debug_prompt = match &launch {
-            Launch::DebugAgent(_, prompt) => Some(prompt.clone()),
+            Launch::Agent(id) => Some(id.clone()),
             _ => None,
         };
         if is_runtime
@@ -1898,21 +1786,8 @@ impl App {
                     .collect();
                 ("Runtime".to_owned(), runtime.exe.clone(), Vec::new(), env)
             }
-            Launch::Agent(id) | Launch::DebugAgent(id, _) => {
-                let mut request = self.agent_request(&id)?;
-                if let Some(prompt) = debug_prompt {
-                    match request.clone().with_prompt(&id, prompt) {
-                        Ok(r) => request = r,
-                        Err(e) if e == "__paste__" => {
-                            // Agent doesn't accept prompt via CLI args (custom
-                            // agent, antigravity-cli, kiro-cli, etc.).
-                            // Launch it normally; the payload is injected via
-                            // bracketed-paste by send_debug_direct once
-                            // the terminal is running.
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+            Launch::Agent(id) => {
+                let request = self.agent_request(&id)?;
                 let name = request.name().to_owned();
                 let runtime = get_runtime(&mut self.runtime)?;
                 let command = request.command(cwd, &runtime.data)?;
@@ -2000,56 +1875,6 @@ impl App {
             .find(|tab| tab.tab_id == id)
     }
 
-    fn send_debug_direct(&mut self, agent: String, payload: String) -> Task<Message> {
-        let matches =
-            |session: &Session| !session.ended && session.agent.as_deref() == Some(agent.as_str());
-        let index = self
-            .terminals
-            .iter()
-            .position(|session| Some(session.id) == self.active && matches(session))
-            .or_else(|| self.terminals.iter().rposition(matches));
-        if let Some(session) = index.and_then(|index| self.terminals.get_mut(index)) {
-            let clean = runtime::terminal_text(&payload);
-            session.terminal.handle(iced_term::Command::ProxyToBackend(
-                iced_term::BackendCommand::Write(
-                    format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
-                ),
-            ));
-            let id = session.id;
-            self.notice = format!("Debug request sent to {}", session.title);
-            return self.update(Message::SelectTerminal(id));
-        }
-        // No matching terminal is running yet. Launch the agent.
-        // - For CLI-arg agents (claude, codex, opencode, gemini): pass the
-        //   payload as a launch argument via Launch::DebugAgent so the agent
-        //   starts with the context already loaded.
-        // - For paste-only agents (custom, antigravity-cli, kiro-cli, …):
-        //   launch normally and schedule a bracketed-paste injection after the
-        //   agent has had time to start.
-        if agents::Launch::accepts_prompt_arg(&agent) {
-            return self.update(Message::Launch(Launch::DebugAgent(agent, payload)));
-        }
-        // Paste-only agent: launch now, inject payload after a settle delay.
-        match self.launch(Launch::Agent(agent.clone())) {
-            Ok(new_id) => {
-                self.notice = format!("Starting {agent} — debug context will be sent shortly…");
-                let select = self.update(Message::SelectTerminal(new_id));
-                let inject = Task::perform(
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(3500)).await;
-                        (new_id, payload)
-                    },
-                    |(id, text)| Message::PasteDebug(id, text),
-                );
-                Task::batch([select, inject])
-            }
-            Err(error) => {
-                self.notice = error;
-                Task::none()
-            }
-        }
-    }
-
     fn runtime_action(&mut self, operation: RuntimeOperation) -> Task<Message> {
         self.menu = None;
         let focus = if matches!(
@@ -2110,41 +1935,29 @@ impl App {
             first.min(second) + 1,
             first.max(second) + 1
         );
-        let clean = payload
-            .chars()
-            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-            .collect::<String>();
-        // Target: active terminal first, then the most-recently-started agent
-        // terminal matching self.debug_agent, then any running agent terminal,
-        // then any running terminal at all — so the selection reaches whatever
-        // the user is working with regardless of focus.
-        let target = self
-            .terminals
+        self.paste_into_terminal(&payload, "Selection")
+    }
+
+    fn terminal_paste_target(&self) -> Option<usize> {
+        self.terminals
             .iter()
             .position(|session| Some(session.id) == self.active && !session.ended)
-            .or_else(|| {
-                self.terminals.iter().rposition(|session| {
-                    !session.ended
-                        && session.agent.is_some()
-                        && self
-                            .debug_agent
-                            .as_deref()
-                            .is_none_or(|a| session.agent.as_deref() == Some(a))
-                })
-            })
             .or_else(|| {
                 self.terminals
                     .iter()
                     .rposition(|session| !session.ended && session.agent.is_some())
             })
-            .or_else(|| self.terminals.iter().rposition(|session| !session.ended));
-        if let Some(session) = target.and_then(|i| self.terminals.get_mut(i)) {
+            .or_else(|| self.terminals.iter().rposition(|session| !session.ended))
+    }
+
+    fn paste_into_terminal(&mut self, payload: &str, label: &str) -> Task<Message> {
+        self.menu = None;
+        if let Some(index) = self.terminal_paste_target() {
+            let session = &mut self.terminals[index];
             session.terminal.handle(iced_term::Command::ProxyToBackend(
-                iced_term::BackendCommand::Write(
-                    format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
-                ),
+                iced_term::BackendCommand::Write(terminal_paste_bytes(payload)),
             ));
-            self.notice = "Selection sent to the active terminal.".into();
+            self.notice = format!("{label} pasted into {}.", session.title);
             let id = session.id;
             return self.update(Message::SelectTerminal(id));
         }
@@ -2929,69 +2742,153 @@ impl App {
             SidebarPage::Git => {
                 let mut content = column![
                     row![
-                        text("Git").size(14),
+                        text("Git").size(15).color(color(0xe3e6ef)),
                         space::horizontal(),
                         sidebar_button("refresh", "Refresh Git status", Message::RefreshGit)
                     ]
                     .align_y(iced::Center)
                 ]
-                .spacing(12);
+                .spacing(10)
+                .width(Fill);
                 match &self.git_status {
                     Some(Ok(status)) => {
+                        let columns = ((self.sidebar_width - 91.0) / 7.2).max(9.0) as usize;
+                        let (branch, upstream) = status
+                            .branch
+                            .split_once("...")
+                            .map_or((status.branch.as_str(), None), |(branch, upstream)| {
+                                (branch, Some(upstream))
+                            });
+                        let mut branch_label = column![
+                            text(compact_git_label(branch, columns, false))
+                                .size(13)
+                                .color(color(0xdde1ed))
+                        ]
+                        .spacing(3)
+                        .width(Fill);
+                        if let Some(upstream) = upstream {
+                            branch_label = branch_label.push(
+                                text(compact_git_label(upstream, columns, false))
+                                    .size(11)
+                                    .color(color(0xa0a8bb)),
+                            );
+                        }
                         content = content.push(
-                            row![
-                                icon("account_tree", 16),
-                                text(&status.branch)
-                                    .size(12)
-                                    .wrapping(iced::widget::text::Wrapping::Word)
-                            ]
-                            .spacing(8),
+                            container(
+                                row![
+                                    icon("account_tree", 17).color(color(0xa8b5ee)),
+                                    branch_label,
+                                ]
+                                .spacing(9)
+                                .align_y(iced::Center),
+                            )
+                            .padding([8, 9])
+                            .width(Fill)
+                            .clip(true)
+                            .style(|_| {
+                                surface(0x23252d).border(
+                                    iced::border::rounded(8).width(1).color(color(0x303443)),
+                                )
+                            }),
                         );
                         if status.files.is_empty() {
-                            content = content
-                                .push(text("Working tree clean").size(12).color(color(0xa0a7b4)));
-                        }
-                        let entries =
-                            status
-                                .files
-                                .iter()
-                                .fold(column![].spacing(3), |rows, file| {
+                            content = content.push(
+                                container(
+                                    text("Working tree clean").size(12).color(color(0xa0a7b4)),
+                                )
+                                .padding([5, 9]),
+                            );
+                        } else {
+                            content = content.push(
+                                row![
+                                    text("Changed files").size(12).color(color(0xc3cad9)),
+                                    space::horizontal(),
+                                    text(status.files.len()).size(11).color(color(0xa0a8bb)),
+                                ]
+                                .padding([0, 8])
+                                .align_y(iced::Center),
+                            );
+                            let entries = status.files.iter().fold(
+                                column![].spacing(2).width(Fill),
+                                |rows, file| {
                                     let path = project.join(&file.path);
-                                    let ink = if file.status.contains('D') {
-                                        0xed7777
+                                    let active = self.active_document.as_ref() == Some(&path);
+                                    let name = file
+                                        .path
+                                        .file_name()
+                                        .unwrap_or(file.path.as_os_str())
+                                        .to_string_lossy();
+                                    let mut labels = column![
+                                        text(compact_git_label(&name, columns, false))
+                                            .size(13)
+                                            .color(color(0xe4e7f0))
+                                    ]
+                                    .spacing(3)
+                                    .width(Fill);
+                                    if let Some(parent) = file
+                                        .path
+                                        .parent()
+                                        .filter(|path| !path.as_os_str().is_empty())
+                                    {
+                                        labels = labels.push(
+                                            text(compact_git_label(
+                                                &parent.to_string_lossy(),
+                                                columns,
+                                                true,
+                                            ))
+                                            .size(11)
+                                            .color(color(0xa0a8bb)),
+                                        );
+                                    }
+                                    let (ink, badge) = if file.status.contains('U') {
+                                        (0xf6a984, 0x3b2927)
+                                    } else if file.status.contains('D') {
+                                        (0xf09696, 0x39272e)
                                     } else if file.status == "??" || file.status.contains('A') {
-                                        0x65ce99
+                                        (0x86dbb3, 0x22362f)
                                     } else {
-                                        0xd5b674
+                                        (0xe4c389, 0x37302a)
                                     };
-                                    rows.push(
-                                        button(
-                                            row![
-                                                icons::jetbrains(
-                                                    entry_icon(&file.path.to_string_lossy(), false),
-                                                    16
-                                                ),
-                                                text(file.path.to_string_lossy())
-                                                    .size(12)
-                                                    .width(Fill),
-                                                text(&file.status)
+                                    let action = button(
+                                        row![
+                                            icons::jetbrains(entry_icon(&name, false), 16),
+                                            container(labels).width(Fill).clip(true),
+                                            container(
+                                                text(file.status.trim())
                                                     .font(MONO)
-                                                    .size(11)
+                                                    .size(10)
                                                     .color(color(ink))
-                                            ]
-                                            .spacing(8)
-                                            .align_y(iced::Center),
-                                        )
-                                        .padding([7, 6])
-                                        .width(Fill)
-                                        .style(|_, status| control_style(status, false))
-                                        .on_press_maybe(
-                                            path.is_file().then_some(Message::OpenFile(path)),
-                                        ),
+                                            )
+                                            .center_x(29)
+                                            .padding([3, 0])
+                                            .style(move |_| surface(badge)
+                                                .border(iced::border::rounded(4))),
+                                        ]
+                                        .spacing(8)
+                                        .align_y(iced::Center),
                                     )
-                                });
-                        content =
-                            content.push(scrollable(entries).style(scrollbar_style).height(Fill));
+                                    .padding([7, 8])
+                                    .width(Fill)
+                                    .style(move |_, status| control_style(status, active))
+                                    .on_press_maybe(
+                                        file.openable.then_some(Message::OpenFile(path)),
+                                    );
+                                    rows.push(
+                                        iced::widget::tooltip(
+                                            action,
+                                            text(file.path.to_string_lossy().into_owned()).size(11),
+                                            iced::widget::tooltip::Position::Right,
+                                        )
+                                        .delay(Duration::from_millis(450))
+                                        .padding(7)
+                                        .snap_within_viewport(true)
+                                        .style(tooltip_style),
+                                    )
+                                },
+                            );
+                            content = content
+                                .push(scrollable(entries).style(scrollbar_style).height(Fill));
+                        }
                     }
                     Some(Err(error)) => {
                         content = content
@@ -3717,6 +3614,14 @@ impl App {
     }
 }
 
+fn terminal_paste_bytes(payload: &str) -> Vec<u8> {
+    let clean: String = payload
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    format!("\x1b[200~{clean}\x1b[201~").into_bytes()
+}
+
 async fn clean_installers() -> Result<usize, String> {
     let Some(paths) = rfd::AsyncFileDialog::new()
         .set_title("Choose previous Kestrel installers")
@@ -3977,6 +3882,21 @@ fn resize_frame<'a>(content: Element<'a, Message>, maximized: bool) -> Element<'
         .into()
 }
 
+fn compact_git_label(label: &str, columns: usize, keep_tail: bool) -> String {
+    let length = label.chars().count();
+    if length <= columns {
+        return label.to_owned();
+    }
+    if keep_tail {
+        let tail: String = label.chars().skip(length - columns + 1).collect();
+        format!("…{tail}")
+    } else {
+        let mut prefix: String = label.chars().take(columns - 1).collect();
+        prefix.push('…');
+        prefix
+    }
+}
+
 fn sidebar_button<'a>(glyph: &str, label: &'static str, action: Message) -> Element<'a, Message> {
     iced::widget::tooltip(
         button(icons::jetbrains(glyph, 15))
@@ -4064,6 +3984,14 @@ fn theme(_: &App) -> Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_paste_strips_control_keys_and_leaves_submission_to_the_user() {
+        assert_eq!(
+            terminal_paste_bytes("first\r\n\tsecond\x1b\u{7}"),
+            b"\x1b[200~first\n\tsecond\x1b[201~"
+        );
+    }
 
     #[test]
     fn a_confirmed_reload_supersedes_an_older_background_read() {

@@ -339,38 +339,6 @@ impl Launch {
         self
     }
 
-    pub(crate) fn family(&self, id: &str) -> Option<String> {
-        known_agent_family(id)
-            .or_else(|| known_agent_family(&self.executable))
-            .map(str::to_owned)
-    }
-    /// Whether this agent can receive a debug prompt via CLI arguments on launch.
-    /// Agents that don't support argument injection receive the payload via
-    /// bracketed-paste into their already-running terminal instead.
-    pub(crate) fn accepts_prompt_arg(id: &str) -> bool {
-        matches!(id, "claude" | "codex" | "opencode" | "gemini")
-    }
-
-    pub(crate) fn with_prompt(mut self, id: &str, prompt: String) -> Result<Self, String> {
-        // ponytail: bounded argv works with the existing Windows script wrapper;
-        // use a file/IPC transport if larger debug requests become necessary.
-        if prompt.encode_utf16().count() > 6000 {
-            return Err("Debug context is too large; choose an earlier stop line or use an already running agent".into());
-        }
-        match id {
-            "claude" | "codex" => self.args.push(prompt),
-            "opencode" => self.args.extend(["run".into(), prompt]),
-            "gemini" => self.args.extend(["--prompt-interactive".into(), prompt]),
-            _ => {
-                // Custom agents, antigravity-cli, kiro-cli, etc. don't accept
-                // the prompt via CLI args. The caller must use paste injection
-                // into their running terminal instead — see send_debug_direct.
-                return Err("__paste__".into());
-            }
-        }
-        Ok(self)
-    }
-
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -579,7 +547,7 @@ fn install_result(output: std::process::Output) -> Result<(), String> {
 mod discovery_tests {
     use super::*;
     #[test]
-    fn installers_are_allowlisted_and_debug_prompts_are_arguments() {
+    fn installers_are_allowlisted_and_connection_urls_require_encryption() {
         assert!(endpoint("https://example.test/v1").is_ok());
         assert!(endpoint("http://localhost:11434/v1").is_ok());
         assert!(endpoint("http://127.0.0.1:11434").is_ok());
@@ -588,35 +556,6 @@ mod discovery_tests {
         assert!(endpoint("https://user:secret@example.test").is_err());
         assert!(installation("claude").is_some());
         assert!(installation("unknown;cmd").is_none());
-        let launch = Launch {
-            name: "Claude".into(),
-            executable: "claude".into(),
-            args: vec![],
-            open_code: None,
-        };
-        let request = launch
-            .clone()
-            .with_prompt("claude", "Inspect 'quoted' code; $(literal)".into())
-            .unwrap();
-        assert_eq!(request.args.len(), 1);
-        assert!(launch.with_prompt("claude", "x".repeat(6001)).is_err());
-
-        // Custom and third-party agents must return __paste__ so the caller
-        // can fall back to bracketed-paste injection instead of aborting.
-        let agy = Launch {
-            name: "Antigravity".into(),
-            executable: "antigravity-cli".into(),
-            args: vec![],
-            open_code: None,
-        };
-        let err = agy
-            .with_prompt("antigravity-cli", "some debug context".into())
-            .unwrap_err();
-        assert_eq!(err, "__paste__", "custom agent must signal paste fallback");
-        assert!(!Launch::accepts_prompt_arg("antigravity-cli"));
-        assert!(!Launch::accepts_prompt_arg("kiro-cli"));
-        assert!(Launch::accepts_prompt_arg("claude"));
-        assert!(Launch::accepts_prompt_arg("codex"));
     }
 }
 
@@ -1010,11 +949,6 @@ fn known_agent_family(value: &str) -> Option<&'static str> {
             .find(|(id, _, aliases)| id == &key || aliases.iter().any(|alias| *alias == key))
             .map(|(id, _, _)| *id),
     }
-}
-
-pub(crate) fn agent_family(value: &str) -> String {
-    known_agent_family(value.strip_prefix("system:").unwrap_or(value))
-        .map_or_else(|| command_key(value), str::to_owned)
 }
 
 pub(crate) fn discover(candidates: Vec<(String, String, String)>) -> Discovery {

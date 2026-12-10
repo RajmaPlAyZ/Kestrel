@@ -26,6 +26,7 @@ const URL_REGEX: &str = r#"(?:https?://|file://)[^\s<>"`]+|(?:"[^"\r\n]+":\d+(?:
 pub enum Command {
     Write(Vec<u8>),
     Scroll(i32),
+    WheelScroll(i32, Modifiers, Point),
     Resize(Option<Size<f32>>, Option<Size<f32>>),
     SelectStart(SelectionType, (f32, f32)),
     SelectUpdate((f32, f32)),
@@ -217,7 +218,22 @@ impl Backend {
                 term.scroll_display(Scroll::Bottom);
             }
             Command::Scroll(delta) => {
-                self.scroll(&mut term, delta);
+                term.scroll_display(Scroll::Delta(delta));
+            }
+            Command::WheelScroll(delta, modifiers, point) => {
+                if term.mode().intersects(TermMode::MOUSE_MODE) && term.grid().display_offset() == 0
+                {
+                    let button = if delta > 0 {
+                        MouseButton::ScrollUp
+                    } else {
+                        MouseButton::ScrollDown
+                    };
+                    for _ in 0..delta.unsigned_abs().div_ceil(3).min(32) {
+                        self.process_mouse_report(button.clone(), modifiers, point, true);
+                    }
+                } else {
+                    term.scroll_display(Scroll::Delta(delta));
+                }
             }
             Command::Resize(layout_size, font_measure) => {
                 self.resize(&mut term, layout_size, font_measure);
@@ -444,29 +460,6 @@ impl Backend {
 
     fn write<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
         self.notifier.notify(input);
-    }
-
-    fn scroll(&mut self, terminal: &mut Term<EventProxy>, delta_value: i32) {
-        if delta_value != 0 {
-            let scroll = Scroll::Delta(delta_value);
-            if terminal
-                .mode()
-                .contains(TermMode::ALTERNATE_SCROLL | TermMode::ALT_SCREEN)
-            {
-                let line_cmd = if delta_value > 0 { b'A' } else { b'B' };
-                let mut content = vec![];
-
-                for _ in 0..delta_value.abs() {
-                    content.push(0x1b);
-                    content.push(b'O');
-                    content.push(line_cmd);
-                }
-
-                self.notifier.notify(content);
-            } else {
-                terminal.grid_mut().scroll_display(scroll);
-            }
-        }
     }
 
     pub fn selectable_content(&self) -> String {

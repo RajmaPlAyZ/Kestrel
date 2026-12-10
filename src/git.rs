@@ -10,6 +10,7 @@ use std::{
 pub struct File {
     pub path: PathBuf,
     pub status: String,
+    pub openable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,7 +51,11 @@ pub fn status(root: &Path) -> Result<Status, String> {
             ".",
         ],
     )?;
-    parse(&bytes, &repository, &root)
+    let mut status = parse(&bytes, &repository, &root)?;
+    for file in &mut status.files {
+        file.openable = root.join(&file.path).is_file();
+    }
+    Ok(status)
 }
 
 fn parse(bytes: &[u8], repository: &Path, root: &Path) -> Result<Status, String> {
@@ -71,6 +76,7 @@ fn parse(bytes: &[u8], repository: &Path, root: &Path) -> Result<Status, String>
             status.files.push(File {
                 path: relative.to_owned(),
                 status: code.to_owned(),
+                openable: false,
             });
         }
         // With -z, renamed/copied files have a second record for the original path.

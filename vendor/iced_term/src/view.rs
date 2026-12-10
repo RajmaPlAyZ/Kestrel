@@ -152,7 +152,12 @@ impl<'a> TerminalView<'a> {
                 );
             }
             iced::mouse::Event::WheelScrolled { delta } => {
-                Self::handle_wheel_scrolled(state, *delta, &self.term.font.measure, &mut commands);
+                let lines = Self::wheel_lines(state, *delta, self.term.font.measure.height);
+                if lines != 0 {
+                    let point =
+                        mouse_report_point(terminal_content, cursor_position, layout_position);
+                    commands.push(Command::WheelScroll(lines, state.keyboard_modifiers, point));
+                }
             }
             _ => {}
         }
@@ -281,25 +286,15 @@ impl<'a> TerminalView<'a> {
         }
     }
 
-    fn handle_wheel_scrolled(
-        state: &mut TerminalViewState,
-        delta: ScrollDelta,
-        font_measure: &Size<f32>,
-        commands: &mut Vec<Command>,
-    ) {
+    fn wheel_lines(state: &mut TerminalViewState, delta: ScrollDelta, line_height: f32) -> i32 {
         match delta {
-            ScrollDelta::Lines { y, .. } => {
-                let lines = y.signum() * y.abs().round();
-                commands.push(Command::Scroll(lines as i32));
-            }
+            ScrollDelta::Lines { y, .. } => y.round() as i32,
             ScrollDelta::Pixels { y, .. } => {
-                state.scroll_pixels -= y;
-                let line_height = font_measure.height; // Assume this method exists and gives the height of a line
+                state.scroll_pixels += y;
+                let line_height = line_height.max(1.0);
                 let lines = (state.scroll_pixels / line_height).trunc();
                 state.scroll_pixels %= line_height;
-                if lines != 0.0 {
-                    commands.push(Command::Scroll(lines as i32));
-                }
+                lines as i32
             }
         }
     }
@@ -1240,79 +1235,40 @@ mod tests {
         }
     }
 
-    mod handle_wheel_scrolled_tests {
+    mod wheel_tests {
         use super::*;
-        use crate::font::TermFont;
-        use crate::settings::FontSettings;
 
         #[test]
-        fn scroll_with_lines_downward() {
+        fn wheel_lines_and_pixels_use_the_same_direction() {
             let mut state = TerminalViewState::new();
-            let font = TermFont::new(FontSettings::default());
-            let mut commands = Vec::new();
-
-            TerminalView::handle_wheel_scrolled(
-                &mut state,
-                ScrollDelta::Lines { y: 3.0, x: 0.0 }, // Scroll down 3 lines
-                &font.measure,
-                &mut commands,
-            );
-
-            assert_eq!(commands.len(), 1);
-            assert!(matches!(commands[0], Command::Scroll(3)));
+            for y in [3.0, -3.0] {
+                assert_eq!(
+                    TerminalView::wheel_lines(&mut state, ScrollDelta::Lines { y, x: 0.0 }, 20.0),
+                    y as i32,
+                );
+                assert_eq!(
+                    TerminalView::wheel_lines(
+                        &mut state,
+                        ScrollDelta::Pixels {
+                            y: y * 20.0,
+                            x: 0.0
+                        },
+                        20.0
+                    ),
+                    y as i32,
+                );
+            }
         }
 
         #[test]
-        fn scroll_with_lines_upward() {
+        fn wheel_accumulates_touchpad_motion_and_ignores_horizontal_motion() {
             let mut state = TerminalViewState::new();
-            let font = TermFont::new(FontSettings::default());
-            let mut commands = Vec::new();
-
-            TerminalView::handle_wheel_scrolled(
-                &mut state,
-                ScrollDelta::Lines { y: -2.0, x: 0.0 },
-                &font.measure,
-                &mut commands,
-            );
-
-            assert_eq!(commands.len(), 1);
-            assert!(matches!(commands[0], Command::Scroll(-2)));
-        }
-
-        #[test]
-        fn scroll_with_pixels_accumulating_downward() {
-            let mut state = TerminalViewState::new();
-            let font = TermFont::new(FontSettings::default());
-            let mut commands = Vec::new();
-
-            TerminalView::handle_wheel_scrolled(
-                &mut state,
-                ScrollDelta::Pixels { y: 45.0, x: 0.0 },
-                &font.measure,
-                &mut commands,
-            );
-
-            assert_eq!(commands.len(), 1);
-            assert!(matches!(commands[0], Command::Scroll(-2)));
-            assert_eq!(state.scroll_pixels, -8.600002);
-        }
-
-        #[test]
-        fn scroll_with_pixels_accumulating_upward() {
-            let mut state = TerminalViewState::new();
-            let font = TermFont::new(FontSettings::default());
-            let mut commands = Vec::new();
-
-            TerminalView::handle_wheel_scrolled(
-                &mut state,
-                ScrollDelta::Pixels { y: -60.0, x: 0.0 },
-                &font.measure,
-                &mut commands,
-            );
-
-            assert_eq!(commands.len(), 1);
-            assert!(matches!(commands[0], Command::Scroll(3)));
-            assert_eq!(state.scroll_pixels, 5.4000034);
+            for (y, expected) in [(6.0, 0), (7.0, 0), (7.0, 1), (0.0, 0), (-20.0, -1)] {
+                assert_eq!(
+                    TerminalView::wheel_lines(&mut state, ScrollDelta::Pixels { y, x: 50.0 }, 20.0),
+                    expected,
+                );
+            }
         }
     }
 }

@@ -2320,6 +2320,35 @@ impl ClientShellState {
                     .find(|hit| super::contains(hit.inner_rect, point))
                     .cloned()
                 {
+                    if std::env::var_os("HERDR_EMBEDDED").is_some()
+                        && !hit.mouse_reporting
+                        && matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        )
+                    {
+                        // Use the scrollback API even when this client has
+                        // reattached to an older server.
+                        if let Some(metrics) = hit.scroll {
+                            let current = self
+                                .pane_scroll_targets
+                                .get(&hit.pane_id)
+                                .copied()
+                                .unwrap_or(metrics.offset_from_bottom);
+                            let step = self.config.mouse_scroll_lines;
+                            let next = if mouse.kind == MouseEventKind::ScrollUp {
+                                current
+                                    .saturating_add(step)
+                                    .min(metrics.max_offset_from_bottom)
+                            } else {
+                                current.saturating_sub(step)
+                            };
+                            if next != current {
+                                self.push_pane_scroll_offset(hit.pane_id, next, outcome);
+                            }
+                        }
+                        return;
+                    }
                     if self.focused_pane_id().as_deref() != Some(hit.pane_id.as_str()) {
                         self.push_endpoint_method(
                             crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {

@@ -11,8 +11,10 @@ Each build compiles the vendored Herdr source with its lockfile, target, and mat
 ```powershell
 . .\scripts\setup-zig.ps1
 cargo build --release --locked
-.\target\release\kestrel-native.exe
+.\scripts\build-installer.ps1
 ```
+
+The portable executable, offline per-user installer, and SHA-256 checksums are written to `target/distribution`. The installer bundles the compiled Herdr runtime and registers a Start menu shortcut and Windows uninstall entry. Git and individual agent CLIs are configured separately.
 
 ## Test
 
@@ -37,7 +39,7 @@ Dependency maintenance notices and remaining release acceptance work are tracked
 | Agents | Discovery across PATH/npm/WinGet/Scoop, one-click install with confirmation, custom launchers |
 | Changes | Session diff against open-time snapshot, inline diffs, confirmed undo |
 | Git | Branch and working-tree status |
-| Debug | Per-file debug stops, send editor snapshot to any running agent |
+| Debug | Mark a line with F9 or the gutter and paste code through that line into the active terminal |
 | Settings | Launcher overrides, OpenCode model profiles, MCP servers |
 
 ## Stack

@@ -209,6 +209,10 @@ impl Runtime {
             .trim_start_matches('\u{feff}')
             .parse::<DocumentMut>()
             .map_err(|e| format!("Agent config: {e}"))?;
+        // Older Herdr configurations can contain launcher entries that the
+        // bundled runtime no longer reads. Keep them in the shared config and
+        // omit them from Kestrel's generated copy.
+        doc.remove("custom_agents");
         doc["onboarding"] = value(false);
         if !doc.get("update").is_some_and(Item::is_table) {
             doc["update"] = Item::Table(Table::new());
@@ -280,74 +284,6 @@ pub struct RuntimeWorkspace {
 pub struct RuntimeInventory {
     pub tabs: Vec<RuntimeTab>,
     pub workspaces: Vec<RuntimeWorkspace>,
-}
-
-#[derive(Deserialize)]
-struct DebugSnapshot {
-    focused_workspace_id: Option<String>,
-    focused_tab_id: Option<String>,
-    focused_pane_id: Option<String>,
-    #[serde(default)]
-    agents: Vec<DebugPane>,
-}
-
-#[derive(Deserialize)]
-struct DebugPane {
-    pane_id: String,
-    workspace_id: String,
-    tab_id: String,
-    agent: Option<String>,
-    display_agent: Option<String>,
-}
-
-impl DebugSnapshot {
-    fn target(&self, family: &str) -> Result<Option<&str>, String> {
-        let matches = self
-            .agents
-            .iter()
-            .filter(|pane| {
-                [pane.agent.as_deref(), pane.display_agent.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .any(|name| crate::agents::agent_family(name) == family)
-            })
-            .collect::<Vec<_>>();
-        if matches.is_empty() {
-            return Ok(None);
-        }
-        if let Some(focused) = matches
-            .iter()
-            .find(|pane| Some(pane.pane_id.as_str()) == self.focused_pane_id.as_deref())
-        {
-            return Ok(Some(&focused.pane_id));
-        }
-        let in_tab = matches
-            .iter()
-            .filter(|pane| Some(pane.tab_id.as_str()) == self.focused_tab_id.as_deref())
-            .collect::<Vec<_>>();
-        if let [pane] = in_tab.as_slice() {
-            return Ok(Some(&pane.pane_id));
-        }
-        let in_workspace = matches
-            .iter()
-            .filter(|pane| {
-                self.focused_workspace_id
-                    .as_ref()
-                    .is_none_or(|workspace| workspace == &pane.workspace_id)
-            })
-            .collect::<Vec<_>>();
-        if let [pane] = in_workspace.as_slice() {
-            return Ok(Some(&pane.pane_id));
-        }
-        Err("Focus the matching agent pane in Runtime, then send the debug request again.".into())
-    }
-}
-
-pub(crate) fn terminal_text(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect()
 }
 
 fn unwrap_snapshot(mut response: Value) -> Value {
@@ -424,6 +360,35 @@ mod shell_tests {
 mod install_tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn refresh_omits_legacy_agents_only_from_the_generated_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            exe: directory.path().join("herdr.exe"),
+            config: directory.path().join("config.toml"),
+            active_config: directory.path().join("runtime.toml"),
+            data: directory.path().to_owned(),
+        };
+        let source = r#"
+[keys]
+prefix = "ctrl+a"
+
+[[custom_agents]]
+name = "Example"
+command = "example-agent"
+"#;
+        fs::write(&runtime.config, source).unwrap();
+        runtime.refresh_config().unwrap();
+
+        let active = fs::read_to_string(&runtime.active_config)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(active.get("custom_agents").is_none());
+        assert_eq!(active["keys"]["prefix"].as_str(), Some("ctrl+a"));
+        assert_eq!(fs::read_to_string(&runtime.config).unwrap(), source);
+    }
 
     #[test]
     fn install_survives_a_locked_runtime_copy() {
@@ -632,46 +597,5 @@ impl RuntimeClient {
     pub(crate) fn inventory(&self) -> Result<RuntimeInventory, String> {
         serde_json::from_value(unwrap_snapshot(self.request(&["api", "snapshot"])?))
             .map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn send_debug(&self, family: &str, prompt: &str) -> Result<bool, String> {
-        let snapshot: DebugSnapshot =
-            serde_json::from_value(unwrap_snapshot(self.request(&["api", "snapshot"])?))
-                .map_err(|error| format!("Could not read the Runtime agent list: {error}"))?;
-        let Some(pane) = snapshot.target(family)? else {
-            return Ok(false);
-        };
-        let prompt = terminal_text(prompt);
-        // The Windows command line has a UTF-16 limit and may double quoted backslashes.
-        if prompt.encode_utf16().count() > 12_000 {
-            return Err("This debug snapshot is too large for Runtime. Set the debug stop earlier in the file.".into());
-        }
-        self.request(&["agent", "prompt", pane, "--", &prompt])?;
-        Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod debug_tests {
-    use super::*;
-
-    #[test]
-    fn debug_targets_agent_aliases_and_never_guesses_between_panes() {
-        let mut snapshot: DebugSnapshot = serde_json::from_value(serde_json::json!({
-            "focused_workspace_id":"w1", "focused_tab_id":"t1", "focused_pane_id":"p1",
-            "agents":[
-                {"pane_id":"p1","tab_id":"t1","workspace_id":"w1","agent":"agy"},
-                {"pane_id":"p2","tab_id":"t2","workspace_id":"w1","agent":"antigravity"},
-                {"pane_id":"p3","tab_id":"t3","workspace_id":"w2","agent":"claude"}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(snapshot.target("antigravity-cli").unwrap(), Some("p1"));
-        snapshot.focused_pane_id = Some("shell".into());
-        assert_eq!(snapshot.target("antigravity-cli").unwrap(), Some("p1"));
-        snapshot.focused_tab_id = None;
-        assert!(snapshot.target("antigravity-cli").is_err());
-        assert!(snapshot.target("claude").is_err());
-        assert_eq!(snapshot.target("codex").unwrap(), None);
     }
 }

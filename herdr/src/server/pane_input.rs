@@ -167,7 +167,9 @@ fn apply_scroll(
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach mouse wheel input failed: {err}"))?;
         }
-        Some(crate::pane::WheelRouting::AlternateScroll) => {
+        Some(crate::pane::WheelRouting::AlternateScroll)
+            if std::env::var_os("HERDR_EMBEDDED").is_none() =>
+        {
             runtime.scroll_reset();
             let Some(bytes) = runtime.encode_alternate_scroll(wheel_kind) else {
                 return Ok(());
@@ -176,7 +178,10 @@ fn apply_scroll(
                 .try_send_bytes(Bytes::from(bytes))
                 .map_err(|err| format!("terminal attach alternate scroll input failed: {err}"))?;
         }
-        Some(crate::pane::WheelRouting::HostScroll) | None => match direction {
+        Some(
+            crate::pane::WheelRouting::HostScroll | crate::pane::WheelRouting::AlternateScroll,
+        )
+        | None => match direction {
             AttachScrollDirection::Up => runtime.scroll_up(lines.max(1) as usize),
             AttachScrollDirection::Down => runtime.scroll_down(lines.max(1) as usize),
         },
