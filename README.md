@@ -1,24 +1,42 @@
 # Kestrel
 
-Kestrel is a Windows workbench with a Monaco editor, PowerShell terminals, and agent launchers. It uses Tauri 2, Rust, React, and TypeScript.
+A Windows workbench built with [Iced](https://github.com/iced-rs/iced) and WGPU. It embeds [Herdr](https://github.com/RajmaPlAyZ/herdr) and opens a Runtime session when a project loads.
 
-## Build on Windows
+## Build
 
-1. Install Node.js, the Rust MSVC toolchain, and Visual Studio C++ Build Tools. Development also requires the WebView2 runtime.
-2. Place a compatible Windows runtime executable at `../herdr/target/release/herdr.exe` relative to this checkout. Kestrel embeds it at compile time. The runtime must support `status server --json`, `api snapshot`, `tab create`, `tab focus`, `pane split`, and `agent start`. See [the upstream runtime](https://github.com/herdrdev/herdr).
-3. From the Kestrel checkout, run:
+Requires the Windows MSVC Rust toolchain. The build embeds a Herdr binary — by default it expects `../herdr/target/release/herdr.exe` relative to this directory. Set `KESTREL_HERDR_EXE` to point to a different path.
 
-   ```powershell
-   npm.cmd ci
-   npm.cmd run tauri build
-   ```
+```powershell
+cargo build --release --locked
+.\target\release\kestrel-native.exe
+```
 
-The build produces `src-tauri/target/release/kestrel.exe` and a Windows installer under `src-tauri/target/release/bundle/nsis`. Use `npm.cmd run tauri dev` to run the app in development.
+## Test
 
-The agent providers use local CLI installations. Use **Agent settings → Launchers** to set an executable path or add a custom launcher. Use **OpenCode connections** to configure a model endpoint or MCP servers for new OpenCode tabs.
+```powershell
+cargo test --locked
+```
 
-## Agent workbench
+## What it does
 
-Use the **+** menu in Agents to launch a direct session or start a supported agent in the embedded Runtime. The Runtime uses Herdr's workspace, tab, pane, and agent lifecycle APIs. **Runtime sessions** lists its workspaces and tabs and lets you focus a running tab from the sidebar.
+| Area | Features |
+| --- | --- |
+| Home | Open folder, Git clone, project history, installer cleanup |
+| File explorer | Expand folders, create/delete files and folders, follow agent edits |
+| Editor | Multi-tab UTF-8, syntax highlighting, find, undo/redo, disk compare, conflict-safe save |
+| Terminal | Herdr Runtime by default, shell tabs, pane splits, direct agent tabs, send selection |
+| Agents | Discovery across PATH/npm/WinGet/Scoop, one-click install with confirmation, custom launchers |
+| Changes | Session diff against open-time snapshot, inline diffs, confirmed undo |
+| Git | Branch and working-tree status |
+| Debug | Per-file debug stops, send editor snapshot to any running agent |
+| Settings | Launcher overrides, OpenCode model profiles, MCP servers |
 
-**Live changes** lists file writes in the open workspace. Monaco refreshes clean buffers as changes reach disk. **Follow** opens changed files while the editor is idle. If a file changes while you have unsaved edits, use **Compare** to review the two versions before reloading or merging.
+## Stack
+
+- **Iced 0.14** — UI framework (WGPU renderer)
+- **iced_term** (vendored, MIT) — Alacritty terminal over ConPTY
+- **Herdr** (embedded) — multiplexed agent Runtime
+- **Material Icons Regular** — bundled icon font (Apache 2.0)
+- **JetBrains IntelliJ New UI SVGs** — file-type icons (Apache 2.0)
+
+Runtime state and settings are stored under `%LOCALAPPDATA%\Kestrel\Native Preview`.

@@ -1,0 +1,499 @@
+//! Embedded Herdr runtime: installation, configuration, and the socket helper.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use toml_edit::{DocumentMut, Item, Table, value};
+
+pub(crate) const NO_WINDOW: u32 = 0x08000000;
+const OPENCODE_SHELL: &str = include_str!("opencode.ps1");
+
+const SEED_CONFIG: &str = r#"# Kestrel runtime preferences.
+[onboarding]
+completed = true
+
+[update]
+version_check = false
+manifest_check = false
+
+[keys]
+prefix = "f12"
+"#;
+
+pub struct Runtime {
+    pub exe: PathBuf,
+    pub config: PathBuf,
+    active_config: PathBuf,
+    pub data: PathBuf,
+}
+
+fn env_path(name: &str) -> io::Result<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is not set.")))
+}
+
+pub(crate) fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage_file(path, bytes)?.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+pub(crate) use crate::pty::shell;
+
+impl Runtime {
+    pub fn install(bytes: &[u8], folder: &str, _seed: bool) -> io::Result<Self> {
+        let data = env_path("LOCALAPPDATA")?.join(folder);
+        let exe = data.join("bin").join("runtime.exe");
+        let config = env_path("USERPROFILE")?
+            .join(".config")
+            .join("herdr")
+            .join("config.toml");
+        let active_config = data.join("runtime.toml");
+        fs::create_dir_all(exe.parent().unwrap())?;
+        fs::create_dir_all(config.parent().unwrap())?;
+        if !fs::read(&exe).is_ok_and(|current| current == bytes) {
+            replace_file(&exe, bytes)?;
+        }
+        let commands = data.join("shell-commands");
+        fs::create_dir_all(&commands)?;
+        let wrapper = commands.join("opencode.ps1");
+        if !fs::read(&wrapper).is_ok_and(|current| current == OPENCODE_SHELL.as_bytes()) {
+            replace_file(&wrapper, OPENCODE_SHELL.as_bytes())?;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&config)
+        {
+            Ok(mut file) => file.write_all(SEED_CONFIG.as_bytes())?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            exe,
+            config,
+            active_config,
+            data,
+        })
+    }
+
+    pub fn refresh_config(&self) -> Result<(), String> {
+        let source = fs::read_to_string(&self.config).map_err(|e| e.to_string())?;
+        let mut doc = source
+            .trim_start_matches('\u{feff}')
+            .parse::<DocumentMut>()
+            .map_err(|e| format!("Agent config: {e}"))?;
+        doc["onboarding"] = value(false);
+        if !doc.get("update").is_some_and(Item::is_table) {
+            doc["update"] = Item::Table(Table::new());
+        }
+        doc["update"]["version_check"] = value(false);
+        doc["update"]["manifest_check"] = value(false);
+        // The workbench reserves Ctrl+B for its own sidebar.
+        if !doc.get("keys").is_some_and(Item::is_table) {
+            doc["keys"] = Item::Table(Table::new());
+        }
+        if doc["keys"].get("prefix").is_none() {
+            doc["keys"]["prefix"] = value("f12");
+        }
+        replace_file(&self.active_config, doc.to_string().as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn shell_path(&self) -> OsString {
+        let inherited = env::var_os("PATH").unwrap_or_default();
+        let commands = self.data.join("shell-commands");
+        env::join_paths(
+            std::iter::once(commands.clone())
+                .chain(env::split_paths(&inherited).filter(|entry| entry != &commands)),
+        )
+        .unwrap_or(inherited)
+    }
+}
+
+pub(crate) fn runtime_env(runtime: &Runtime, cwd: &Path) -> [(&'static str, OsString); 6] {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hash = DefaultHasher::new();
+    cwd.hash(&mut hash);
+    let session_name = format!("kestrel-{:016x}", hash.finish());
+    let runtime_state = runtime.data.join("runtime-state");
+    [
+        ("HERDR_SESSION", session_name.into()),
+        (
+            "HERDR_CONFIG_PATH",
+            runtime.active_config.as_os_str().to_owned(),
+        ),
+        ("XDG_CONFIG_HOME", runtime_state.as_os_str().to_owned()),
+        ("XDG_STATE_HOME", runtime_state.into_os_string()),
+        ("TERM", "xterm-256color".into()),
+        ("PATH", runtime.shell_path()),
+    ]
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeTab {
+    pub tab_id: String,
+    pub workspace_id: String,
+    pub label: String,
+    pub pane_count: usize,
+    pub focused: bool,
+    pub agent_status: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeWorkspace {
+    pub workspace_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeInventory {
+    pub tabs: Vec<RuntimeTab>,
+    pub workspaces: Vec<RuntimeWorkspace>,
+}
+
+#[derive(Deserialize)]
+struct DebugSnapshot {
+    focused_workspace_id: Option<String>,
+    focused_tab_id: Option<String>,
+    focused_pane_id: Option<String>,
+    #[serde(default)]
+    agents: Vec<DebugPane>,
+}
+
+#[derive(Deserialize)]
+struct DebugPane {
+    pane_id: String,
+    workspace_id: String,
+    tab_id: String,
+    agent: Option<String>,
+    display_agent: Option<String>,
+}
+
+impl DebugSnapshot {
+    fn target(&self, family: &str) -> Result<Option<&str>, String> {
+        let matches = self
+            .agents
+            .iter()
+            .filter(|pane| {
+                [pane.agent.as_deref(), pane.display_agent.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| crate::agents::agent_family(name) == family)
+            })
+            .collect::<Vec<_>>();
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if let Some(focused) = matches
+            .iter()
+            .find(|pane| Some(pane.pane_id.as_str()) == self.focused_pane_id.as_deref())
+        {
+            return Ok(Some(&focused.pane_id));
+        }
+        let in_tab = matches
+            .iter()
+            .filter(|pane| Some(pane.tab_id.as_str()) == self.focused_tab_id.as_deref())
+            .collect::<Vec<_>>();
+        if let [pane] = in_tab.as_slice() {
+            return Ok(Some(&pane.pane_id));
+        }
+        let in_workspace = matches
+            .iter()
+            .filter(|pane| {
+                self.focused_workspace_id
+                    .as_ref()
+                    .is_none_or(|workspace| workspace == &pane.workspace_id)
+            })
+            .collect::<Vec<_>>();
+        if let [pane] = in_workspace.as_slice() {
+            return Ok(Some(&pane.pane_id));
+        }
+        Err("Focus the matching agent pane in Runtime, then send the debug request again.".into())
+    }
+}
+
+pub(crate) fn terminal_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect()
+}
+
+fn unwrap_snapshot(mut response: Value) -> Value {
+    response
+        .as_object_mut()
+        .and_then(|result| result.remove("snapshot"))
+        .unwrap_or(response)
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn opencode_shell_uses_standalone_for_v2_interactive_launches_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("kestrel");
+        let installed = temp.path().join("installed");
+        fs::create_dir(&wrapper).unwrap();
+        fs::create_dir(&installed).unwrap();
+        fs::write(wrapper.join("opencode.ps1"), OPENCODE_SHELL).unwrap();
+        fs::write(
+            installed.join("opencode.ps1"),
+            r#"if ($args.Count -eq 1 -and $args[0] -eq '--version') {
+    "opencode v$env:KESTREL_TEST_OPENCODE_VERSION"
+    return
+}
+"ARGS=$($args -join '|')"
+"#,
+        )
+        .unwrap();
+        let inherited = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(
+            [wrapper, installed]
+                .into_iter()
+                .chain(env::split_paths(&inherited)),
+        )
+        .unwrap();
+        for (version, script, expected) in [
+            ("2.0.32", "opencode", "ARGS=--standalone"),
+            ("2.0.32", "opencode .", "ARGS=--standalone|."),
+            (
+                "2.0.32",
+                "opencode --server http://localhost:4096",
+                "ARGS=--server|http://localhost:4096",
+            ),
+            ("1.19.0", "opencode", "ARGS="),
+        ] {
+            let output = Command::new(shell())
+                .current_dir(temp.path())
+                .creation_flags(NO_WINDOW)
+                .env("PATH", &path)
+                .env("KESTREL_TEST_OPENCODE_VERSION", version)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        }
+    }
+}
+
+pub(crate) struct RuntimeClient {
+    exe: PathBuf,
+    cwd: String,
+    env: [(&'static str, OsString); 6],
+}
+
+impl RuntimeClient {
+    pub(crate) fn new(runtime: &Runtime, cwd: &Path) -> Self {
+        Self {
+            exe: runtime.exe.clone(),
+            cwd: display_path(cwd),
+            env: runtime_env(runtime, cwd),
+        }
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub(crate) fn request(&self, args: &[&str]) -> Result<Value, String> {
+        let output = Command::new(&self.exe)
+            .creation_flags(NO_WINDOW)
+            .current_dir(&self.cwd)
+            .envs(self.env.iter().map(|(key, value)| (*key, value)))
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_ENV")
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        let parsed = serde_json::from_slice::<Value>(&output.stdout);
+        if let Ok(value) = &parsed
+            && let Some(problem) = value.get("error")
+        {
+            return Err(problem
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The runtime request failed.")
+                .to_owned());
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr
+                .lines()
+                .next()
+                .unwrap_or("The runtime request failed.");
+            return Err(message.replace("herdr", "Kestrel runtime"));
+        }
+        if output.stdout.is_empty() {
+            return Ok(Value::Null);
+        }
+        let value = parsed.map_err(|e| e.to_string())?;
+        Ok(value.get("result").cloned().unwrap_or(value))
+    }
+
+    pub(crate) fn wait_until_ready(&self) -> Result<(), String> {
+        for _ in 0..40 {
+            if self
+                .request(&["status", "server", "--json"])
+                .is_ok_and(|state| state["running"] == true)
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(125));
+        }
+        Err("The Runtime terminal did not become ready.".into())
+    }
+
+    pub(crate) fn open_shell(&self, workspace: Option<&str>) -> Result<(), String> {
+        self.wait_until_ready()?;
+        let path = self
+            .env
+            .iter()
+            .find(|(key, _)| *key == "PATH")
+            .map(|(_, path)| path);
+        let pane_path = path.map(|path| format!("PATH={}", path.to_string_lossy()));
+        let mut args = vec!["tab", "create", "--label", "Shell", "--focus"];
+        if let Some(workspace) = workspace {
+            args.extend(["--workspace", workspace]);
+        } else {
+            args.extend(["--cwd", &self.cwd]);
+        }
+        if let Some(path) = pane_path.as_deref() {
+            args.extend(["--env", path]);
+        }
+        self.request(&args)?;
+        Ok(())
+    }
+
+    pub(crate) fn split(&self, direction: &str) -> Result<(), String> {
+        if !matches!(direction, "right" | "down") {
+            return Err("Choose a valid split direction.".into());
+        }
+        let snapshot = unwrap_snapshot(self.request(&["api", "snapshot"])?);
+        let pane = snapshot["focused_pane_id"]
+            .as_str()
+            .ok_or("No Runtime pane is focused.")?;
+        self.request(&[
+            "pane",
+            "split",
+            "--pane",
+            pane,
+            "--direction",
+            direction,
+            "--focus",
+        ])?;
+        Ok(())
+    }
+
+    pub(crate) fn focus(&self, tab_id: &str) -> Result<(), String> {
+        self.tab_command("focus", tab_id, &[])
+    }
+
+    pub(crate) fn rename(&self, tab_id: &str, label: &str) -> Result<(), String> {
+        let label = label.trim();
+        if label.is_empty() || label.chars().any(char::is_control) {
+            return Err("Enter a tab name without control characters.".into());
+        }
+        self.tab_command("rename", tab_id, &[label])
+    }
+
+    pub(crate) fn close(&self, tab_id: &str) -> Result<(), String> {
+        self.tab_command("close", tab_id, &[])
+    }
+
+    fn tab_command(&self, action: &str, tab_id: &str, options: &[&str]) -> Result<(), String> {
+        if tab_id.is_empty() || tab_id.starts_with('-') || tab_id.chars().any(char::is_control) {
+            return Err("Invalid runtime tab.".into());
+        }
+        let mut args = vec!["tab", action, tab_id];
+        args.extend_from_slice(options);
+        self.request(&args)?;
+        Ok(())
+    }
+
+    pub(crate) fn inventory(&self) -> Result<RuntimeInventory, String> {
+        serde_json::from_value(unwrap_snapshot(self.request(&["api", "snapshot"])?))
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn send_debug(&self, family: &str, prompt: &str) -> Result<bool, String> {
+        let snapshot: DebugSnapshot =
+            serde_json::from_value(unwrap_snapshot(self.request(&["api", "snapshot"])?))
+                .map_err(|error| format!("Could not read the Runtime agent list: {error}"))?;
+        let Some(pane) = snapshot.target(family)? else {
+            return Ok(false);
+        };
+        let prompt = terminal_text(prompt);
+        // The Windows command line has a UTF-16 limit and may double quoted backslashes.
+        if prompt.encode_utf16().count() > 12_000 {
+            return Err("This debug snapshot is too large for Runtime. Set the debug stop earlier in the file.".into());
+        }
+        self.request(&["agent", "prompt", pane, "--", &prompt])?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_targets_agent_aliases_and_never_guesses_between_panes() {
+        let mut snapshot: DebugSnapshot = serde_json::from_value(serde_json::json!({
+            "focused_workspace_id":"w1", "focused_tab_id":"t1", "focused_pane_id":"p1",
+            "agents":[
+                {"pane_id":"p1","tab_id":"t1","workspace_id":"w1","agent":"agy"},
+                {"pane_id":"p2","tab_id":"t2","workspace_id":"w1","agent":"antigravity"},
+                {"pane_id":"p3","tab_id":"t3","workspace_id":"w2","agent":"claude"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(snapshot.target("antigravity-cli").unwrap(), Some("p1"));
+        snapshot.focused_pane_id = Some("shell".into());
+        assert_eq!(snapshot.target("antigravity-cli").unwrap(), Some("p1"));
+        snapshot.focused_tab_id = None;
+        assert!(snapshot.target("antigravity-cli").is_err());
+        assert!(snapshot.target("claude").is_err());
+        assert_eq!(snapshot.target("codex").unwrap(), None);
+    }
+}
