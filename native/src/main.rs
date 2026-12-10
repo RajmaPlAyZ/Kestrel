@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
 mod changes;
@@ -1817,18 +1817,11 @@ impl App {
         let bar = mouse_area(
             container(
                 row![
+                    window_control(WindowAction::Close),
+                    window_control(WindowAction::Minimize),
+                    window_control(WindowAction::Maximize),
                     menus,
                     space::horizontal(),
-                    window_control("\u{e921}", WindowAction::Minimize),
-                    window_control(
-                        if self.maximized {
-                            "\u{e923}"
-                        } else {
-                            "\u{e922}"
-                        },
-                        WindowAction::Maximize
-                    ),
-                    window_control("\u{e8bb}", WindowAction::Close),
                 ]
                 .align_y(iced::Center),
             )
@@ -2197,18 +2190,29 @@ impl App {
                 .clip(true)
                 .into()
         });
-        let mut modes = row![].spacing(5).align_y(iced::Center);
+        let mut modes = row![].spacing(4).align_y(iced::Center);
         for (label, glyph, mode) in [
-            ("Split", "split", Layout::Split),
-            ("Agents", "terminal", Layout::Agents),
-            ("Code", "code", Layout::Editor),
-            ("CLI", "terminal", Layout::Terminal),
-            ("Group", "difference", Layout::Group),
+            ("Split view · Ctrl+1", "split", Layout::Split),
+            ("Agents · Ctrl+2", "terminal", Layout::Agents),
+            ("Code editor · Ctrl+3", "code", Layout::Editor),
+            ("CLI terminal · Ctrl+4", "terminal", Layout::Terminal),
+            ("Group changes · Ctrl+5", "difference", Layout::Group),
         ] {
+            let selected = self.layout == mode;
             modes = modes.push(
-                icon_label(glyph, label, Message::Layout(mode))
-                    .padding([5, 9])
-                    .style(move |_, status| control_style(status, self.layout == mode)),
+                iced::widget::tooltip(
+                    button(icon(glyph, 17))
+                        .padding(6)
+                        .style(move |_, status| control_style(status, selected))
+                        .on_press(Message::Layout(mode)),
+                    text(label).size(12),
+                    iced::widget::tooltip::Position::Bottom,
+                )
+                .gap(6)
+                .padding(7)
+                .delay(std::time::Duration::from_millis(350))
+                .snap_within_viewport(true)
+                .style(tooltip_style),
             );
             if mode == Layout::Agents {
                 modes = modes.push(icon_button(
@@ -2253,32 +2257,38 @@ impl App {
         if self.documents.is_empty() {
             return space::horizontal().height(0).into();
         }
-        let tabs = self.documents.iter().fold(row![].spacing(5), |tabs, file| {
+        let tabs = self.documents.iter().fold(row![].spacing(2), |tabs, file| {
             let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-            let label = format!("{name}{}", if file.dirty { " •" } else { "" });
+            // Truncate long file names so each tab stays compact with many open files
+            let display_name: String = if name.len() > 18 {
+                format!("{}...", &name[..16])
+            } else {
+                name.to_string()
+            };
+            let label = format!("{display_name}{}", if file.dirty { " \u{2022}" } else { "" });
             let active = self.active_document.as_ref() == Some(&file.path);
             let open = button(
                 row![
-                    icons::jetbrains(entry_icon(&name, false), 15),
-                    text(label).size(12)
+                    icons::jetbrains(entry_icon(&name, false), 14),
+                    text(label).size(11)
                 ]
-                .spacing(7)
+                .spacing(5)
                 .align_y(iced::Center),
             )
-            .padding([5, 8])
+            .padding([4, 6])
             .on_press(Message::OpenFile(file.path.clone()))
             .style(|_, status| control_style(status, false));
-            let close = button(text("×").size(13))
-                .padding([3, 6])
+            let close = button(text("\u{00d7}").size(12))
+                .padding([2, 5])
                 .on_press(Message::CloseFile(file.path.clone()))
                 .style(|_, status| control_style(status, false));
             tabs.push(
                 container(row![open, close].align_y(iced::Center))
-                    .height(29)
-                    .padding([0, 2])
+                    .height(28)
+                    .padding([0, 1])
                     .style(move |_| {
                         surface(if active { 0x303344 } else { 0x22242b }).border(
-                            iced::border::rounded(8).width(1).color(color(if active {
+                            iced::border::rounded(7).width(1).color(color(if active {
                                 0x555a7a
                             } else {
                                 0x32353f
@@ -2289,11 +2299,11 @@ impl App {
         });
         container(scrollable(tabs).style(scrollbar_style).direction(
             scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(7).scroller_width(6),
+                scrollable::Scrollbar::new().width(5).scroller_width(4),
             ),
         ))
-        .padding([2, 8])
-        .height(40)
+        .padding([3, 8])
+        .height(36)
         .width(Fill)
         .style(|_| surface(0x18191d))
         .into()
@@ -2564,7 +2574,7 @@ impl App {
             .into()
     }
 
-    fn agent_launchers(&self) -> Vec<(String, String)> {
+    pub(crate) fn agent_launchers(&self) -> Vec<(String, String)> {
         let mut launchers = self.settings.launchers();
         for agent in &self.discovered_agents {
             if !launchers.iter().any(|(id, _)| id == &agent.id) {
@@ -3207,7 +3217,7 @@ fn quiet<'a>(label: impl Into<String>, message: Message) -> button::Button<'a, M
         .on_press(message)
 }
 
-fn control_style(status: button::Status, selected: bool) -> button::Style {
+pub(crate) fn control_style(status: button::Status, selected: bool) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: (selected || hovered)
@@ -3252,38 +3262,66 @@ fn icon_button<'a>(glyph: &str, label: &'static str, action: Message) -> Element
     .into()
 }
 
-fn tooltip_style(_: &Theme) -> container::Style {
+pub(crate) fn tooltip_style(_: &Theme) -> container::Style {
     surface(0x292c34)
         .color(color(0xe1e4ee))
         .border(iced::border::rounded(6).color(color(0x454956)).width(1))
 }
 
-fn window_control(glyph: &'static str, action: WindowAction) -> button::Button<'static, Message> {
-    button(
-        text(glyph)
-            .font(Font::with_name("Segoe MDL2 Assets"))
-            .size(10)
-            .center(),
-    )
-    .padding(0)
-    .width(42)
-    .height(34)
-    .on_press(Message::WindowAction(action))
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: hovered.then(|| {
-                color(if matches!(action, WindowAction::Close) {
-                    0xc42b1c
-                } else {
-                    0x303137
-                })
-                .into()
+fn window_control(action: WindowAction) -> Element<'static, Message> {
+    let (fill, hover_fill) = match action {
+        WindowAction::Close => (0xff5f57, 0xff3b30),
+        WindowAction::Minimize => (0xffbd2e, 0xffaa00),
+        WindowAction::Maximize => (0x28c841, 0x1aaa2f),
+        _ => (0x555760, 0x6a6d7a),
+    };
+    let dot = container(space::horizontal())
+        .width(13)
+        .height(13)
+        .style(move |_| {
+            container::Style::default()
+                .background(color(fill))
+                .border(iced::border::rounded(999))
+        });
+    iced::widget::tooltip(
+        button(dot)
+            .padding(0)
+            .width(28)
+            .height(34)
+            .on_press(Message::WindowAction(action))
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: None,
+                    border: iced::border::rounded(999),
+                    text_color: color(0xd8dbe5),
+                    shadow: if hovered {
+                        iced::Shadow {
+                            color: color(hover_fill),
+                            offset: iced::Vector::new(0.0, 0.0),
+                            blur_radius: 4.0,
+                        }
+                    } else {
+                        iced::Shadow::default()
+                    },
+                    ..Default::default()
+                }
             }),
-            text_color: color(0xd8dbe5),
-            ..Default::default()
-        }
-    })
+        text(match action {
+            WindowAction::Close => "Close",
+            WindowAction::Minimize => "Minimize",
+            WindowAction::Maximize => "Maximize / restore",
+            _ => "",
+        })
+        .size(12),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .padding(6)
+    .delay(std::time::Duration::from_millis(350))
+    .snap_within_viewport(true)
+    .style(tooltip_style)
+    .into()
 }
 
 fn resize_frame<'a>(content: Element<'a, Message>, maximized: bool) -> Element<'a, Message> {

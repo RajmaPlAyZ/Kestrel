@@ -2,7 +2,7 @@ use crate::{
     App, Element, Fill, MONO, Message, ResizeTarget, Task, color, diagnostics, quiet, runtime,
     surface,
 };
-use iced::widget::{column, container, row, scrollable, space, text, text_editor, text_input};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_editor, text_input};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
 use std::fs;
@@ -472,12 +472,6 @@ impl App {
             crate::icon("code", 16),
             text("Code Editor").size(13),
             space::horizontal(),
-            quiet("Save", Message::Save),
-            iced::widget::tooltip(
-                quiet("Hot reload", Message::HotReload),
-                text("Save and reload this file · Ctrl+F5").size(11),
-                iced::widget::tooltip::Position::Bottom
-            ),
         ]
         .spacing(8)
         .align_y(iced::Center);
@@ -494,23 +488,68 @@ impl App {
             iced::widget::pick_list(choices, selected, |choice: AgentChoice| {
                 Message::DebugTarget(choice.id)
             })
-            .placeholder("Choose agent")
+            .placeholder("Agent")
             .text_size(11)
             .padding([2, 8]),
-            quiet(
-                file.debug_stop
-                    .map_or("Set stop · F9".into(), |line| format!(
-                        "Stop: line {}",
-                        line + 1
-                    )),
-                Message::DebugStop(usize::MAX)
-            ),
-            iced::widget::button(text("Send debug").size(11))
-                .padding([2, 8])
-                .on_press_maybe(file.debug_stop.map(|_| Message::SendDebug))
-                .style(|_, status| crate::control_style(status, false)),
+            iced::widget::tooltip(
+                quiet(
+                    file.debug_stop
+                        .map_or("F9".into(), |line| format!(":{}", line + 1)),
+                    Message::DebugStop(usize::MAX)
+                ),
+                text(file.debug_stop.map_or(
+                    "Set debug stop (click gutter or F9)".into(),
+                    |line| format!("Debug stop: line {} · click to clear", line + 1)
+                )).size(11),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6)
+            .padding(7)
+            .delay(std::time::Duration::from_millis(350))
+            .snap_within_viewport(true)
+            .style(crate::tooltip_style),
+            iced::widget::tooltip(
+                button(crate::icon("send", 15))
+                    .padding([3, 6])
+                    .on_press_maybe(file.debug_stop.map(|_| Message::SendDebug))
+                    .style(|_, status| crate::control_style(status, false)),
+                text("Send debug snapshot to agent").size(11),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6)
+            .padding(7)
+            .delay(std::time::Duration::from_millis(350))
+            .snap_within_viewport(true)
+            .style(crate::tooltip_style),
+            space::horizontal(),
+            iced::widget::tooltip(
+                button(crate::icon("save", 15))
+                    .padding([3, 6])
+                    .on_press(Message::Save)
+                    .style(|_, status| crate::control_style(status, false)),
+                text("Save · Ctrl+S").size(11),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6)
+            .padding(7)
+            .delay(std::time::Duration::from_millis(350))
+            .snap_within_viewport(true)
+            .style(crate::tooltip_style),
+            iced::widget::tooltip(
+                button(crate::icon("autorenew", 15))
+                    .padding([3, 6])
+                    .on_press(Message::HotReload)
+                    .style(|_, status| crate::control_style(status, false)),
+                text("Hot reload · Ctrl+F5").size(11),
+                iced::widget::tooltip::Position::Top,
+            )
+            .gap(6)
+            .padding(7)
+            .delay(std::time::Duration::from_millis(350))
+            .snap_within_viewport(true)
+            .style(crate::tooltip_style),
         ]
-        .spacing(8)
+        .spacing(4)
         .align_y(iced::Center);
         let mut pane = column![
             container(
