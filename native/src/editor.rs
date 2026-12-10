@@ -2,7 +2,9 @@ use crate::{
     App, Element, Fill, MONO, Message, ResizeTarget, Task, color, diagnostics, quiet, runtime,
     surface,
 };
-use iced::widget::{button, column, container, row, scrollable, space, text, text_editor, text_input};
+use iced::widget::{
+    button, column, container, row, scrollable, space, text, text_editor, text_input,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
 use std::fs;
@@ -500,7 +502,8 @@ impl App {
                 text(file.debug_stop.map_or(
                     "Set debug stop (click gutter or F9)".into(),
                     |line| format!("Debug stop: line {} · click to clear", line + 1)
-                )).size(11),
+                ))
+                .size(11),
                 iced::widget::tooltip::Position::Top,
             )
             .gap(6)

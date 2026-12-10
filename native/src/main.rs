@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
 mod changes;
@@ -1817,16 +1817,21 @@ impl App {
         let bar = mouse_area(
             container(
                 row![
-                    window_control(WindowAction::Close),
-                    window_control(WindowAction::Minimize),
-                    window_control(WindowAction::Maximize),
                     menus,
                     space::horizontal(),
+                    row![
+                        window_control(WindowAction::Minimize),
+                        window_control(WindowAction::Maximize),
+                        window_control(WindowAction::Close),
+                    ]
+                    .spacing(2)
+                    .align_y(iced::Center),
                 ]
                 .align_y(iced::Center),
             )
             .padding(iced::Padding {
                 left: 7.,
+                right: 8.,
                 ..Default::default()
             })
             .height(34)
@@ -2265,7 +2270,10 @@ impl App {
             } else {
                 name.to_string()
             };
-            let label = format!("{display_name}{}", if file.dirty { " \u{2022}" } else { "" });
+            let label = format!(
+                "{display_name}{}",
+                if file.dirty { " \u{2022}" } else { "" }
+            );
             let active = self.active_document.as_ref() == Some(&file.path);
             let open = button(
                 row![
@@ -3269,41 +3277,32 @@ pub(crate) fn tooltip_style(_: &Theme) -> container::Style {
 }
 
 fn window_control(action: WindowAction) -> Element<'static, Message> {
-    let (fill, hover_fill) = match action {
-        WindowAction::Close => (0xff5f57, 0xff3b30),
-        WindowAction::Minimize => (0xffbd2e, 0xffaa00),
-        WindowAction::Maximize => (0x28c841, 0x1aaa2f),
-        _ => (0x555760, 0x6a6d7a),
+    let fill = match action {
+        WindowAction::Close => 0xff5f57,
+        WindowAction::Minimize => 0xffbd2e,
+        WindowAction::Maximize => 0x28c841,
+        _ => 0x555760,
     };
-    let dot = container(space::horizontal())
-        .width(13)
-        .height(13)
-        .style(move |_| {
-            container::Style::default()
-                .background(color(fill))
-                .border(iced::border::rounded(999))
-        });
+    let dot = iced::widget::svg(iced::widget::svg::Handle::from_memory(
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><circle cx='6' cy='6' r='6' fill='#{fill:06x}'/></svg>"
+        )
+        .into_bytes(),
+    ))
+    .width(12)
+    .height(12);
     iced::widget::tooltip(
-        button(dot)
+        button(container(dot).center(24))
             .padding(0)
-            .width(28)
-            .height(34)
+            .width(24)
+            .height(24)
             .on_press(Message::WindowAction(action))
             .style(move |_, status| {
                 let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
-                    background: None,
-                    border: iced::border::rounded(999),
+                    background: hovered.then(|| color(0x303239).into()),
+                    border: iced::border::rounded(6),
                     text_color: color(0xd8dbe5),
-                    shadow: if hovered {
-                        iced::Shadow {
-                            color: color(hover_fill),
-                            offset: iced::Vector::new(0.0, 0.0),
-                            blur_radius: 4.0,
-                        }
-                    } else {
-                        iced::Shadow::default()
-                    },
                     ..Default::default()
                 }
             }),
