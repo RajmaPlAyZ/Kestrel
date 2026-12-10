@@ -1,0 +1,537 @@
+use crate::{App, Element, Fill, Message, Task, color, diagnostics, quiet, runtime, surface, MONO};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_editor, text_input};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const EDITOR_LINE: f32 = 19.0;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EditorCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    FindNext,
+    Compare,
+}
+
+struct EditorSnapshot {
+    text: String,
+    cursor: text_editor::Cursor,
+    top: usize,
+}
+
+pub(crate) struct Document {
+    pub(crate) path: PathBuf,
+    disk: String,
+    pub(crate) content: text_editor::Content,
+    pub(crate) dirty: bool,
+    pub(crate) conflict: bool,
+    external: Option<String>,
+    top: usize,
+    pub(crate) visible: usize,
+    undo: VecDeque<EditorSnapshot>,
+    redo: VecDeque<EditorSnapshot>,
+    pub(crate) checks: Vec<diagnostics::Problem>,
+    pub(crate) lint: Vec<diagnostics::Problem>,
+    pub(crate) check_at: Option<Instant>,
+    pub(crate) watcher: Option<(
+        RecommendedWatcher,
+        mpsc::Receiver<notify::Result<notify::Event>>,
+    )>,
+}
+
+impl Document {
+    fn read(path: &Path) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(FILE_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > FILE_LIMIT || bytes.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Choose a text file smaller than 2 MB.",
+            ));
+        }
+        String::from_utf8(bytes).map_err(std::io::Error::other)
+    }
+
+    pub(crate) fn open(path: PathBuf) -> std::io::Result<Self> {
+        let disk = Self::read(&path)?;
+        let (sender, receiver) = mpsc::channel();
+        let watcher = notify::recommended_watcher(move |event| {
+            let _ = sender.send(event);
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(path.parent().unwrap(), RecursiveMode::NonRecursive)?;
+            Ok((watcher, receiver))
+        })
+        .ok();
+        let content = text_editor::Content::with_text(&disk);
+        Ok(Self {
+            path,
+            disk,
+            content,
+            dirty: false,
+            conflict: false,
+            external: None,
+            top: 0,
+            visible: 1,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            checks: Vec::new(),
+            lint: Vec::new(),
+            check_at: Some(Instant::now()),
+            watcher,
+        })
+    }
+
+    pub(crate) fn refresh(&mut self, force: bool) -> std::io::Result<bool> {
+        let current = Self::read(&self.path)?;
+        if current == self.disk && !force {
+            self.conflict = false;
+            self.external = None;
+            return Ok(false);
+        }
+        if self.dirty && !force {
+            self.conflict = true;
+            self.external = Some(current);
+            return Ok(false);
+        }
+        let cursor = self.content.cursor();
+        self.content = text_editor::Content::with_text(&current);
+        self.jump(cursor.position.line, cursor.position.column);
+        self.disk = current;
+        self.dirty = false;
+        self.conflict = false;
+        self.external = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.check_at = Some(Instant::now());
+        self.lint.clear();
+        Ok(true)
+    }
+
+    pub(crate) fn changed_on_disk(&self) -> bool {
+        self.watcher.as_ref().is_none_or(|(_, events)| {
+            events.try_iter().any(|event| {
+                event.map_or(true, |event| {
+                    event.need_rescan() || event.paths.iter().any(|path| path == &self.path)
+                })
+            })
+        })
+    }
+
+    pub(crate) fn save(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let content = self.content.text();
+        let staged =
+            runtime::stage_file(&self.path, content.as_bytes()).map_err(|e| e.to_string())?;
+        if !Self::read(&self.path).is_ok_and(|value| value == self.disk) {
+            self.conflict = true;
+            return Err("The file changed on disk. Copy your edits before reloading.".into());
+        }
+        staged.persist(&self.path).map_err(|e| e.to_string())?;
+        self.disk = content;
+        self.dirty = false;
+        self.conflict = false;
+        Ok(())
+    }
+
+    fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            text: self.content.text(),
+            cursor: self.content.cursor(),
+            top: self.top,
+        }
+    }
+
+    fn remember(history: &mut VecDeque<EditorSnapshot>, change: EditorSnapshot) {
+        history.push_back(change);
+        let mut bytes = history.iter().map(|item| item.text.len()).sum::<usize>();
+        while history.len() > 1 && (history.len() > 80 || bytes > 4 * FILE_LIMIT as usize) {
+            if let Some(old) = history.pop_front() {
+                bytes -= old.text.len();
+            }
+        }
+    }
+
+    pub(crate) fn edit(&mut self, action: text_editor::Action, visible: usize) {
+        self.visible = visible.max(1);
+        let before = action.is_edit().then(|| self.snapshot());
+        let wheel = match action {
+            text_editor::Action::Scroll { lines } => Some(lines),
+            _ => None,
+        };
+        self.content.perform(action);
+        let limit = self.content.line_count().saturating_sub(self.visible);
+        if let Some(lines) = wheel {
+            self.top = self.top.saturating_add_signed(lines as isize).min(limit);
+        } else {
+            self.keep_cursor_visible();
+        }
+        if let Some(before) = before {
+            let text = self.content.text();
+            if before.text != text {
+                Self::remember(&mut self.undo, before);
+                self.redo.clear();
+                self.dirty = text != self.disk;
+                self.lint.clear();
+                self.check_at = Some(Instant::now() + Duration::from_millis(240));
+            }
+        }
+    }
+
+    fn keep_cursor_visible(&mut self) {
+        let line = self.content.cursor().position.line;
+        if line < self.top {
+            self.top = line;
+        }
+        if line >= self.top + self.visible {
+            self.top = line + 1 - self.visible;
+        }
+        self.top = self
+            .top
+            .min(self.content.line_count().saturating_sub(self.visible));
+    }
+
+    fn restore(&mut self, redo: bool) {
+        let before = self.snapshot();
+        let state = if redo {
+            self.redo.pop_back()
+        } else {
+            self.undo.pop_back()
+        };
+        if let Some(state) = state {
+            Self::remember(if redo { &mut self.undo } else { &mut self.redo }, before);
+            self.content = text_editor::Content::with_text(&state.text);
+            self.content.move_to(state.cursor);
+            self.top = state.top;
+            self.dirty = state.text != self.disk;
+            self.lint.clear();
+            self.check_at = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn jump(&mut self, line: usize, column: usize) {
+        let line = line.min(self.content.line_count().saturating_sub(1));
+        let mut column = self.content.line(line).map_or(0, |row| {
+            let mut end = column.min(row.text.len());
+            while !row.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        });
+        if self.content.line_count() == 0 {
+            column = 0;
+        }
+        self.content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        self.keep_cursor_visible();
+    }
+
+    fn find(&mut self, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let start = self.content.cursor().position;
+        let count = self.content.line_count();
+        for index in 0..=count {
+            let line = (start.line + index) % count.max(1);
+            let Some(row) = self.content.line(line) else {
+                continue;
+            };
+            let offset = if index == 0 {
+                start.column.min(row.text.len())
+            } else {
+                0
+            };
+            let Some(column) = row
+                .text
+                .get(offset..)
+                .and_then(|tail| tail.find(query))
+                .map(|found| found + offset)
+            else {
+                continue;
+            };
+            self.content.move_to(text_editor::Cursor {
+                position: text_editor::Position {
+                    line,
+                    column: column + query.len(),
+                },
+                selection: Some(text_editor::Position { line, column }),
+            });
+            self.keep_cursor_visible();
+            return true;
+        }
+        false
+    }
+}
+
+impl App {
+    pub(crate) fn editor_command(&mut self, command: EditorCommand) -> Task<Message> {
+        self.menu = None;
+        if self.settings.page.is_some() || self.home || self.active_document.is_none() {
+            return Task::none();
+        }
+        let query = self.find.clone().unwrap_or_default();
+        let Some(file) = self.active_file_mut() else {
+            return Task::none();
+        };
+        match command {
+            EditorCommand::Undo => file.restore(false),
+            EditorCommand::Redo => file.restore(true),
+            EditorCommand::SelectAll => file.content.perform(text_editor::Action::SelectAll),
+            EditorCommand::Find => {
+                self.find = Some(
+                    file.content
+                        .selection()
+                        .filter(|value| !value.contains('\n'))
+                        .unwrap_or_default(),
+                );
+                return iced::widget::operation::focus("code-find");
+            }
+            EditorCommand::FindNext => {
+                if !file.find(&query) && !query.is_empty() {
+                    self.notice = "No matching text.".into();
+                }
+            }
+            EditorCommand::Compare => self.compare = !self.compare,
+            EditorCommand::Copy | EditorCommand::Cut => {
+                if let Some(value) = file.content.selection() {
+                    if matches!(command, EditorCommand::Cut) {
+                        file.edit(
+                            text_editor::Action::Edit(text_editor::Edit::Delete),
+                            file.visible,
+                        );
+                    }
+                    return iced::clipboard::write(value);
+                }
+            }
+            EditorCommand::Paste => {
+                let path = file.path.clone();
+                return iced::clipboard::read().map(move |text| Message::Paste(path.clone(), text));
+            }
+        }
+        Task::none()
+    }
+
+    pub(crate) fn editor_view(&self) -> Element<'_, Message> {
+        let Some(file) = self.active_file() else {
+            return container(
+                text("Open a file from the sidebar")
+                    .size(13)
+                    .color(color(0xa0a7b4)),
+            )
+            .center(Fill)
+            .style(|_| surface(0x18191d))
+            .into();
+        };
+        let tabs = self.documents.iter().fold(row![].spacing(3), |tabs, item| {
+            let name = item.path.file_name().unwrap_or_default().to_string_lossy();
+            let indicator = if item.conflict {
+                "  !"
+            } else if item.dirty {
+                "  •"
+            } else {
+                ""
+            };
+            let mut tab = quiet(
+                format!("{name}{indicator}"),
+                Message::OpenFile(item.path.clone()),
+            );
+            if item.path == file.path {
+                tab = tab.style(button::secondary);
+            }
+            tabs.push(row![tab, quiet("×", Message::CloseFile(item.path.clone()))])
+        });
+        let heading = row![
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3)
+                ))
+                .width(Fill),
+            quiet("Save", Message::Save),
+        ]
+        .align_y(iced::Center);
+        let mut pane = column![
+            container(heading)
+                .padding([3, 8])
+                .width(Fill)
+                .style(|_| surface(0x1c1d21))
+        ]
+        .height(Fill);
+        if file.conflict {
+            let alert = row![
+                text("File changed on disk").size(12),
+                space::horizontal(),
+                quiet("Compare", Message::Editor(EditorCommand::Compare)),
+                quiet("Reload…", Message::ConfirmReload)
+            ]
+            .align_y(iced::Center);
+            pane = pane.push(
+                container(alert)
+                    .padding([5, 8])
+                    .width(Fill)
+                    .style(|_| surface(0x39313c)),
+            );
+        }
+        if let Some(query) = &self.find {
+            pane = pane.push(
+                row![
+                    text_input("Find in file", query)
+                        .id("code-find")
+                        .padding(6)
+                        .on_input(Message::FindText)
+                        .on_submit(Message::Editor(EditorCommand::FindNext)),
+                    quiet("Next", Message::Editor(EditorCommand::FindNext)),
+                    quiet("×", Message::Escape)
+                ]
+                .align_y(iced::Center)
+                .padding([4, 8]),
+            );
+        }
+        let editor = iced::widget::responsive(move |size| {
+            let visible = (((size.height - 16.0) / EDITOR_LINE).floor() as usize).max(1);
+            let top = file
+                .top
+                .min(file.content.line_count().saturating_sub(visible));
+            let current = file.content.cursor().position;
+            let mut gutter = column![];
+            for line in top..(top + visible + 1).min(file.content.line_count()) {
+                let issue = file.checks.iter().chain(&file.lint).find(|problem| problem.line == line);
+                let ink = if let Some(issue) = issue {
+                    if issue.warning { 0xe0b970 } else { 0xff8a8a }
+                } else if current.line == line {
+                    0xd8dfed
+                } else {
+                    0x798493
+                };
+                gutter = gutter.push(
+                    container(
+                        text((line + 1).to_string())
+                            .font(MONO)
+                            .size(12)
+                            .color(color(ink)),
+                    )
+                    .width(Fill)
+                    .height(EDITOR_LINE)
+                    .align_x(iced::Right)
+                    .align_y(iced::Center),
+                );
+            }
+            let extension = file
+                .path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("txt");
+            let bottom = file.content.line_count().saturating_sub(visible);
+            let editor = row![
+                container(gutter)
+                    .padding([8, 7])
+                    .width(46)
+                    .height(Fill)
+                    .clip(true)
+                    .style(|_| surface(0x181a20)),
+                text_editor(&file.content)
+                    .font(MONO)
+                    .size(13)
+                    .height(Fill)
+                    .padding([8, 9])
+                    .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
+                        EDITOR_LINE
+                    )))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .on_action(move |action| Message::Edit(action, visible))
+                    .highlight(extension, iced::highlighter::Theme::Base16Mocha),
+            ]
+            .height(Fill);
+            if bottom == 0 { editor.into() } else {
+                editor.push(iced::widget::vertical_slider(0..=bottom as i32, (bottom - top) as i32,
+                    move |value| Message::Edit(text_editor::Action::Scroll {
+                        lines: (bottom - top) as i32 - value,
+                    }, visible)).width(8).height(Fill)).into()
+            }
+        });
+        if self.compare {
+            let disk = file.external.as_deref().unwrap_or(&file.disk);
+            let reference = column![
+                text("On disk").size(12),
+                scrollable(text(disk).font(MONO).size(12)).height(Fill)
+            ]
+            .spacing(7)
+            .padding(8)
+            .width(iced::Length::FillPortion(1))
+            .height(Fill);
+            pane = pane.push(
+                row![
+                    reference,
+                    container(editor)
+                        .width(iced::Length::FillPortion(1))
+                        .height(Fill)
+                ]
+                .height(Fill),
+            );
+        } else {
+            pane = pane.push(editor);
+        }
+        if self.show_problems {
+            let problems = file
+                .checks
+                .iter()
+                .chain(&file.lint)
+                .fold(column![].spacing(2), |items, problem| {
+                    items.push(quiet(
+                        format!(
+                            "{} · {}:{} · {}",
+                            if problem.warning { "Warning" } else { "Error" },
+                            problem.line + 1,
+                            problem.column + 1,
+                            problem.message
+                        ),
+                        Message::GoTo(problem.line, problem.column),
+                    ))
+                });
+            pane = pane.push(
+                container(scrollable(problems))
+                    .max_height(120)
+                    .width(Fill)
+                    .padding([3, 7]),
+            );
+        }
+        let position = file.content.cursor().position;
+        pane.push(
+            container(
+                row![
+                    quiet(format!("Problems {}", file.checks.len() + file.lint.len()), Message::Problems),
+                    space::horizontal(),
+                    text(format!(
+                        "Ln {}, Col {}    UTF-8",
+                        position.line + 1,
+                        position.column + 1
+                    ))
+                    .size(11)
+                    .color(color(0xa0a7b4))
+                ]
+                .align_y(iced::Center),
+            )
+            .padding([1, 8])
+            .width(Fill)
+            .style(|_| surface(0x1b1c20)),
+        )
+        .into()
+    }
+}
