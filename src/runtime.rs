@@ -42,6 +42,17 @@ fn env_path(name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is not set.")))
 }
 
+fn content_stamp(bytes: &[u8]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for chunk in bytes.chunks(1 << 16) {
+        chunk.hash(&mut hasher);
+    }
+    bytes.len().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 pub(crate) fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -68,16 +79,37 @@ pub(crate) use crate::pty::shell;
 impl Runtime {
     pub fn install(bytes: &[u8], folder: &str, _seed: bool) -> io::Result<Self> {
         let data = env_path("LOCALAPPDATA")?.join(folder);
-        let exe = data.join("bin").join("runtime.exe");
+        let bin = data.join("bin");
+        // A running herdr keeps its executable locked, so the staged binary is
+        // named by a stamp of its contents: a new build lands beside the old
+        // one instead of failing to replace it (os error 5).
+        let stamp = content_stamp(bytes);
+        let exe = bin.join(format!("runtime-{stamp}.exe"));
         let config = env_path("USERPROFILE")?
             .join(".config")
             .join("herdr")
             .join("config.toml");
         let active_config = data.join("runtime.toml");
-        fs::create_dir_all(exe.parent().unwrap())?;
+        fs::create_dir_all(&bin)?;
         fs::create_dir_all(config.parent().unwrap())?;
-        if !fs::read(&exe).is_ok_and(|current| current == bytes) {
+        if !exe.is_file() {
             replace_file(&exe, bytes)?;
+        }
+        // Best-effort sweep of superseded copies and the legacy un-stamped
+        // name. In-use files refuse deletion on Windows and are simply
+        // retried by a later run.
+        if let Ok(entries) = fs::read_dir(&bin) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == "runtime.exe"
+                    || (name.starts_with("runtime-")
+                        && name.ends_with(".exe")
+                        && name != format!("runtime-{stamp}.exe"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
         let commands = data.join("shell-commands");
         fs::create_dir_all(&commands)?;
@@ -135,7 +167,7 @@ impl Runtime {
     }
 }
 
-pub(crate) fn runtime_env(runtime: &Runtime, cwd: &Path) -> [(&'static str, OsString); 6] {
+pub(crate) fn runtime_env(runtime: &Runtime, cwd: &Path) -> [(&'static str, OsString); 7] {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -153,6 +185,9 @@ pub(crate) fn runtime_env(runtime: &Runtime, cwd: &Path) -> [(&'static str, OsSt
         ("XDG_STATE_HOME", runtime_state.into_os_string()),
         ("TERM", "xterm-256color".into()),
         ("PATH", runtime.shell_path()),
+        // Suppress herdr's startup "client + endpoint" config diagnostic
+        // when running embedded inside Kestrel's terminal tabs.
+        ("HERDR_EMBEDDED", "1".into()),
     ]
 }
 
@@ -316,10 +351,42 @@ mod shell_tests {
     }
 }
 
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn install_survives_a_locked_runtime_copy() {
+        let folder = "Kestrel\\Native Preview Install Tests";
+        let first = Runtime::install(b"runtime-v1", folder, false).unwrap();
+        assert!(first.exe.is_file());
+        // Simulate a running herdr holding the current copy: the file cannot
+        // be replaced while locked, so a newer build must stage a new name
+        // instead of failing with "Access is denied (os error 5)".
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&first.exe)
+            .unwrap();
+        let second =
+            Runtime::install(b"runtime-v2-different", folder, false)
+                .expect("install must succeed while the previous runtime is in use");
+        assert_ne!(first.exe, second.exe);
+        assert!(second.exe.is_file());
+        assert!(first.exe.is_file(), "the locked copy stays until it unlocks");
+        drop(locked);
+        // Once unlocked, the next install sweeps the superseded copy.
+        Runtime::install(b"runtime-v2-different", folder, false).unwrap();
+        assert!(!first.exe.is_file(), "superseded copy is cleaned up");
+        let _ = fs::remove_dir_all(first.exe.parent().unwrap());
+    }
+}
+
 pub(crate) struct RuntimeClient {
     exe: PathBuf,
     cwd: String,
-    env: [(&'static str, OsString); 6],
+    env: [(&'static str, OsString); 7],
 }
 
 impl RuntimeClient {

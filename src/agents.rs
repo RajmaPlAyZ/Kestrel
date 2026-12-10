@@ -12,7 +12,7 @@ use portable_pty::CommandBuilder;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     name: String,
@@ -21,14 +21,14 @@ pub struct Launch {
     open_code: Option<OpenCode>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OpenCode {
     model: Option<Model>,
     servers: Vec<McpServer>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Model {
     base_url: String,
@@ -36,7 +36,7 @@ struct Model {
     key_variable: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum McpServer {
     Local { name: String, command: Vec<String> },
@@ -334,6 +334,13 @@ impl Launch {
             .or_else(|| known_agent_family(&self.executable))
             .map(str::to_owned)
     }
+    /// Whether this agent can receive a debug prompt via CLI arguments on launch.
+    /// Agents that don't support argument injection receive the payload via
+    /// bracketed-paste into their already-running terminal instead.
+    pub(crate) fn accepts_prompt_arg(id: &str) -> bool {
+        matches!(id, "claude" | "codex" | "opencode" | "gemini")
+    }
+
     pub(crate) fn with_prompt(mut self, id: &str, prompt: String) -> Result<Self, String> {
         // ponytail: bounded argv works with the existing Windows script wrapper;
         // use a file/IPC transport if larger debug requests become necessary.
@@ -345,10 +352,10 @@ impl Launch {
             "opencode" => self.args.extend(["run".into(), prompt]),
             "gemini" => self.args.extend(["--prompt-interactive".into(), prompt]),
             _ => {
-                return Err(
-                    "Start this custom agent first, then send the debug request to its terminal"
-                        .into(),
-                );
+                // Custom agents, antigravity-cli, kiro-cli, etc. don't accept
+                // the prompt via CLI args. The caller must use paste injection
+                // into their running terminal instead — see send_debug_direct.
+                return Err("__paste__".into());
             }
         }
         Ok(self)
@@ -577,6 +584,23 @@ mod discovery_tests {
             .unwrap();
         assert_eq!(request.args.len(), 1);
         assert!(launch.with_prompt("claude", "x".repeat(6001)).is_err());
+
+        // Custom and third-party agents must return __paste__ so the caller
+        // can fall back to bracketed-paste injection instead of aborting.
+        let agy = Launch {
+            name: "Antigravity".into(),
+            executable: "antigravity-cli".into(),
+            args: vec![],
+            open_code: None,
+        };
+        let err = agy
+            .with_prompt("antigravity-cli", "some debug context".into())
+            .unwrap_err();
+        assert_eq!(err, "__paste__", "custom agent must signal paste fallback");
+        assert!(!Launch::accepts_prompt_arg("antigravity-cli"));
+        assert!(!Launch::accepts_prompt_arg("kiro-cli"));
+        assert!(Launch::accepts_prompt_arg("claude"));
+        assert!(Launch::accepts_prompt_arg("codex"));
     }
 }
 

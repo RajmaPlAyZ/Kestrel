@@ -394,6 +394,14 @@ impl App {
         api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
         event_hub: crate::api::EventHub,
     ) -> Self {
+        // Suppress the startup config diagnostic when running embedded in
+        // another application (Kestrel, etc.) — the host UI shows its own
+        // status and the diagnostic line is visual noise.
+        let config_diagnostic = if std::env::var_os("HERDR_EMBEDDED").is_some() {
+            None
+        } else {
+            config_diagnostic
+        };
         Self::try_new(config, policy, config_diagnostic, api_rx, event_hub)
             .expect("test app startup")
     }

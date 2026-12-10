@@ -26,6 +26,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const RUNTIME: &[u8] = include_bytes!(env!("KESTREL_EMBEDDED_RUNTIME"));
+// Set by build.rs: "1" when the embedded runtime is only a placeholder
+// because herdr could not be located or built on this machine.
+const fn runtime_is_placeholder(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 1 && bytes[0] == b'1'
+}
+const RUNTIME_IS_PLACEHOLDER: bool = runtime_is_placeholder(env!("KESTREL_RUNTIME_STUB"));
 const LOGO: &[u8] = include_bytes!("../assets/kestrel.png");
 const MONO: Font = Font::with_name("Cascadia Mono");
 
@@ -234,6 +241,9 @@ enum Message {
     CloseTerminal(u64),
     ManagedFinished(PathBuf, Result<(), String>),
     Notice(&'static str),
+    /// Inject a debug payload via bracketed-paste into the terminal with the
+    /// given session id, after the agent has had time to start.
+    PasteDebug(u64, String),
     Escape,
 }
 
@@ -716,8 +726,15 @@ impl App {
                         && !session.ended
                         && session.agent.as_deref() == Some(agent.as_str())
                 });
+                // Agents that accept a prompt via CLI args (claude, codex,
+                // opencode, gemini) can be launched fresh with the payload.
+                // All other agents (custom, antigravity-cli, kiro-cli, …)
+                // must receive the payload via bracketed-paste into their
+                // running terminal — go straight to send_debug_direct.
+                let can_inject_via_args = agents::Launch::accepts_prompt_arg(&agent);
                 let runtime_session = self.terminals.iter().find(|s| s.runtime && !s.ended);
-                if !direct_is_active
+                if can_inject_via_args
+                    && !direct_is_active
                     && let (Some(project), Some(runtime), Some(session)) =
                         (self.project.clone(), self.runtime.as_ref(), runtime_session)
                 {
@@ -1109,6 +1126,25 @@ impl App {
             Message::Notice(notice) => {
                 self.notice = notice.into();
                 self.menu = None;
+            }
+            Message::PasteDebug(target_id, payload) => {
+                // Bracketed-paste injection for agents that don't accept CLI
+                // args (antigravity-cli, kiro-cli, custom agents, etc.).
+                // We wait for the terminal to be alive and try up to ~5s.
+                if let Some(session) = self
+                    .terminals
+                    .iter_mut()
+                    .find(|s| s.id == target_id && !s.ended)
+                {
+                    let clean = runtime::terminal_text(&payload);
+                    session.terminal.handle(iced_term::Command::ProxyToBackend(
+                        iced_term::BackendCommand::Write(
+                            format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
+                        ),
+                    ));
+                    self.notice = format!("Debug request sent to {}", session.title);
+                }
+                // If the session already ended or was never created, nothing to do.
             }
             Message::OpenProject => {
                 self.menu = None;
@@ -1813,7 +1849,17 @@ impl App {
             Launch::Agent(id) | Launch::DebugAgent(id, _) => {
                 let mut request = self.agent_request(&id)?;
                 if let Some(prompt) = debug_prompt {
-                    request = request.with_prompt(&id, prompt)?;
+                    match request.clone().with_prompt(&id, prompt) {
+                        Ok(r) => request = r,
+                        Err(e) if e == "__paste__" => {
+                            // Agent doesn't accept prompt via CLI args (custom
+                            // agent, antigravity-cli, kiro-cli, etc.).
+                            // Launch it normally; the payload is injected via
+                            // bracketed-paste by send_debug_direct once
+                            // the terminal is running.
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let name = request.name().to_owned();
                 let runtime = get_runtime(&mut self.runtime)?;
@@ -1914,14 +1960,42 @@ impl App {
             let clean = runtime::terminal_text(&payload);
             session.terminal.handle(iced_term::Command::ProxyToBackend(
                 iced_term::BackendCommand::Write(
-                    format!("\x1b[200~{clean}\x1b[201~]\r").into_bytes(),
+                    format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
                 ),
             ));
             let id = session.id;
             self.notice = format!("Debug request sent to {}", session.title);
             return self.update(Message::SelectTerminal(id));
         }
-        self.update(Message::Launch(Launch::DebugAgent(agent, payload)))
+        // No matching terminal is running yet. Launch the agent.
+        // - For CLI-arg agents (claude, codex, opencode, gemini): pass the
+        //   payload as a launch argument via Launch::DebugAgent so the agent
+        //   starts with the context already loaded.
+        // - For paste-only agents (custom, antigravity-cli, kiro-cli, …):
+        //   launch normally and schedule a bracketed-paste injection after the
+        //   agent has had time to start.
+        if agents::Launch::accepts_prompt_arg(&agent) {
+            return self.update(Message::Launch(Launch::DebugAgent(agent, payload)));
+        }
+        // Paste-only agent: launch now, inject payload after a settle delay.
+        match self.launch(Launch::Agent(agent.clone())) {
+            Ok(new_id) => {
+                self.notice = format!("Starting {agent} — debug context will be sent shortly…");
+                let select = self.update(Message::SelectTerminal(new_id));
+                let inject = Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(3500)).await;
+                        (new_id, payload)
+                    },
+                    |(id, text)| Message::PasteDebug(id, text),
+                );
+                Task::batch([select, inject])
+            }
+            Err(error) => {
+                self.notice = error;
+                Task::none()
+            }
+        }
     }
 
     fn runtime_action(&mut self, operation: RuntimeOperation) -> Task<Message> {
@@ -1988,14 +2062,38 @@ impl App {
             .chars()
             .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
             .collect::<String>();
-        if let Some(session) = self
+        // Target: active terminal first, then the most-recently-started agent
+        // terminal matching self.debug_agent, then any running agent terminal,
+        // then any running terminal at all — so the selection reaches whatever
+        // the user is working with regardless of focus.
+        let target = self
             .terminals
-            .iter_mut()
-            .find(|session| Some(session.id) == self.active && !session.ended)
-        {
+            .iter()
+            .position(|session| Some(session.id) == self.active && !session.ended)
+            .or_else(|| {
+                self.terminals.iter().rposition(|session| {
+                    !session.ended
+                        && session.agent.is_some()
+                        && self
+                            .debug_agent
+                            .as_deref()
+                            .is_none_or(|a| session.agent.as_deref() == Some(a))
+                })
+            })
+            .or_else(|| {
+                self.terminals
+                    .iter()
+                    .rposition(|session| !session.ended && session.agent.is_some())
+            })
+            .or_else(|| {
+                self.terminals
+                    .iter()
+                    .rposition(|session| !session.ended)
+            });
+        if let Some(session) = target.and_then(|i| self.terminals.get_mut(i)) {
             session.terminal.handle(iced_term::Command::ProxyToBackend(
                 iced_term::BackendCommand::Write(
-                    format!("\x1b[200~{clean}\x1b[201~]").into_bytes(),
+                    format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
                 ),
             ));
             self.notice = "Selection sent to the active terminal.".into();
@@ -3622,6 +3720,14 @@ async fn discard_dialog(title: &'static str, text: &'static str) -> bool {
 }
 
 fn get_runtime(slot: &mut Option<runtime::Runtime>) -> Result<&runtime::Runtime, String> {
+    if RUNTIME_IS_PLACEHOLDER {
+        return Err(
+            "The Kestrel runtime is not available because the herdr binary could not be built \
+             on this machine. Build it with `cargo build` in the herdr folder (requires the \
+             bundled Zig 0.16.0 and Rust 1.96.1), then rebuild Kestrel."
+                .into(),
+        );
+    }
     if slot.is_none() {
         *slot = Some(
             runtime::Runtime::install(RUNTIME, r"Kestrel\Native Preview", false)
@@ -3918,6 +4024,28 @@ fn theme(_: &App) -> Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_installs_from_the_embedded_binary() {
+        if RUNTIME_IS_PLACEHOLDER {
+            return;
+        }
+        let mut slot = None;
+        let runtime = get_runtime(&mut slot).unwrap();
+        assert!(
+            runtime.exe.is_file(),
+            "the staged runtime binary must exist at {}",
+            runtime.exe.display()
+        );
+        assert!(
+            runtime
+                .exe
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("runtime-")),
+            "the staged runtime must use the content-stamped name"
+        );
+    }
 
     #[test]
     fn runtime_tab_menu_renames_the_clicked_tab_instead_of_the_focused_tab() {

@@ -1,0 +1,2 @@
+kestrel-native: main entered
+kestrel-native: exited Ok(())
