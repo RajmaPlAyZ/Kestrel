@@ -40,7 +40,7 @@ fn main() {
     };
     let binary = match located {
         Some(found) => Some(found),
-        None => match build_runtime(&herdr_dir, &profile, &exe_name) {
+        None => match build_runtime(&herdr_dir, &profile, &exe_name, &out_dir) {
             Ok(built) => built,
             Err(error) => {
                 if !reason.is_empty() {
@@ -108,7 +108,7 @@ fn locate_runtime(herdr_dir: &Path, exe_name: &str) -> Result<Option<PathBuf>, S
 }
 
 /// Build the vendored herdr checkout and return the produced binary.
-fn build_runtime(herdr_dir: &Path, profile: &str, exe_name: &str) -> Result<Option<PathBuf>, String> {
+fn build_runtime(herdr_dir: &Path, profile: &str, exe_name: &str, out_dir: &Path) -> Result<Option<PathBuf>, String> {
     if !herdr_dir.join("Cargo.toml").is_file() {
         return Ok(None);
     }
