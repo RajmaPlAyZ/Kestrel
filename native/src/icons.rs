@@ -193,3 +193,66 @@ pub fn rail(name: &str, selected: bool) -> iced::widget::Svg<'static> {
             color: Some(crate::color(if selected { 0xe5e6f0 } else { 0x999fb0 })),
         })
 }
+
+/// Brand marks from thesvg.org, bundled so agent menus also work offline.
+pub fn agent(id: &str, name: &str, size: u32) -> iced::Element<'static, crate::Message> {
+    let identity = format!("{id} {name}").to_ascii_lowercase();
+    let (bytes, monochrome): (&[u8], bool) = if identity.contains("claude") {
+        (include_bytes!("../assets/agents/claude.svg"), false)
+    } else if identity.contains("codex") {
+        (include_bytes!("../assets/agents/codex.svg"), true)
+    } else if identity.contains("gemini") {
+        (include_bytes!("../assets/agents/gemini.svg"), false)
+    } else if identity.contains("opencode") {
+        (include_bytes!("../assets/agents/opencode.svg"), true)
+    } else if identity.contains("copilot") {
+        (include_bytes!("../assets/agents/github-copilot.svg"), true)
+    } else if identity.contains("cursor") {
+        (include_bytes!("../assets/agents/cursor.svg"), true)
+    } else if identity.contains("cline") {
+        (include_bytes!("../assets/agents/cline.svg"), true)
+    } else if identity.contains("qwen") {
+        (include_bytes!("../assets/agents/qwen.svg"), false)
+    } else if identity.contains("amazon") || identity.contains("qcli") {
+        (include_bytes!("../assets/agents/amazon-q.svg"), false)
+    } else {
+        return icon("terminal", size).into();
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(bytes))
+        .width(size as f32)
+        .height(size as f32)
+        .style(move |_, _| iced::widget::svg::Style {
+            color: monochrome.then(|| crate::color(0xe1e4ee)),
+        })
+        .into()
+}
+
+/// Compact toolbar set: 16px grid, 1.5px strokes, and a 2px safe area.
+pub fn toolbar(name: &str, size: u32) -> iced::Element<'static, crate::Message> {
+    let paths = match name {
+        "terminal" => {
+            "<rect x='2' y='3' width='12' height='10' rx='1.5'/><path d='m5 6 2 2-2 2m4 0h2'/>"
+        }
+        "plus" => "<path d='M8 3v10M3 8h10'/>",
+        "send" => "<path d='m2.5 3 11 5-11 5 2-5-2-5Zm2 5h9'/>",
+        "save" => "<path d='M3 2.5h8l2 2V13H3V2.5Zm2 0v4h5v-4M5 13V9h6v4'/>",
+        "autorenew" => {
+            "<path d='M13 6a5 5 0 0 0-8.5-2L3 5.5m0-3v3h3M3 10a5 5 0 0 0 8.5 2l1.5-1.5m0 3v-3h-3'/>"
+        }
+        "breakpoint" | "breakpoint-active" => {
+            "<path d='m5.5 2.5-3 3v5l3 3h5l3-3v-5l-3-3h-5Z'/><circle cx='8' cy='8' r='1.25'/>"
+        }
+        _ => return icon(name, size).into(),
+    };
+    let tint = if name == "breakpoint-active" {
+        0xe28585
+    } else {
+        0xb8bfce
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(
+        format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='#b8bfce' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'>{paths}</svg>").into_bytes(),
+    ))
+    .width(size as f32).height(size as f32)
+    .style(move |_, _| iced::widget::svg::Style { color: Some(crate::color(tint)) })
+    .into()
+}

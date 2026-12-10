@@ -2,7 +2,9 @@ use crate::{
     App, Element, Fill, MONO, Message, ResizeTarget, Task, color, diagnostics, quiet, runtime,
     surface,
 };
-use iced::widget::{button, column, container, row, scrollable, space, text, text_editor, text_input};
+use iced::widget::{
+    button, column, container, row, scrollable, space, text, text_editor, text_input,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
 use std::fs;
@@ -485,6 +487,11 @@ impl App {
             .find(|choice| Some(&choice.id) == self.debug_agent.as_ref())
             .cloned();
         let debug = row![
+            crate::icons::agent(
+                selected.as_ref().map_or("", |choice| choice.id.as_str()),
+                selected.as_ref().map_or("", |choice| choice.name.as_str()),
+                16
+            ),
             iced::widget::pick_list(choices, selected, |choice: AgentChoice| {
                 Message::DebugTarget(choice.id)
             })
@@ -492,15 +499,25 @@ impl App {
             .text_size(11)
             .padding([2, 8]),
             iced::widget::tooltip(
-                quiet(
+                button(crate::icons::toolbar(
+                    if file.debug_stop.is_some() {
+                        "breakpoint-active"
+                    } else {
+                        "breakpoint"
+                    },
+                    16
+                ))
+                .padding(6)
+                .on_press(Message::DebugStop(usize::MAX))
+                .style(|_, status| crate::control_style(status, false)),
+                text(
                     file.debug_stop
-                        .map_or("F9".into(), |line| format!(":{}", line + 1)),
-                    Message::DebugStop(usize::MAX)
-                ),
-                text(file.debug_stop.map_or(
-                    "Set debug stop (click gutter or F9)".into(),
-                    |line| format!("Debug stop: line {} · click to clear", line + 1)
-                )).size(11),
+                        .map_or("Set debug stop · F9".into(), |line| format!(
+                            "Debug stop: line {} · click or F9 to clear",
+                            line + 1
+                        ))
+                )
+                .size(11),
                 iced::widget::tooltip::Position::Top,
             )
             .gap(6)
@@ -509,8 +526,8 @@ impl App {
             .snap_within_viewport(true)
             .style(crate::tooltip_style),
             iced::widget::tooltip(
-                button(crate::icon("send", 15))
-                    .padding([3, 6])
+                button(crate::icons::toolbar("send", 16))
+                    .padding(6)
                     .on_press_maybe(file.debug_stop.map(|_| Message::SendDebug))
                     .style(|_, status| crate::control_style(status, false)),
                 text("Send debug snapshot to agent").size(11),
@@ -523,8 +540,8 @@ impl App {
             .style(crate::tooltip_style),
             space::horizontal(),
             iced::widget::tooltip(
-                button(crate::icon("save", 15))
-                    .padding([3, 6])
+                button(crate::icons::toolbar("save", 16))
+                    .padding(6)
                     .on_press(Message::Save)
                     .style(|_, status| crate::control_style(status, false)),
                 text("Save · Ctrl+S").size(11),
@@ -536,8 +553,8 @@ impl App {
             .snap_within_viewport(true)
             .style(crate::tooltip_style),
             iced::widget::tooltip(
-                button(crate::icon("autorenew", 15))
-                    .padding([3, 6])
+                button(crate::icons::toolbar("autorenew", 16))
+                    .padding(6)
                     .on_press(Message::HotReload)
                     .style(|_, status| crate::control_style(status, false)),
                 text("Hot reload · Ctrl+F5").size(11),
@@ -552,18 +569,12 @@ impl App {
         .spacing(4)
         .align_y(iced::Center);
         let mut pane = column![
-            container(
-                scrollable(heading)
-                    .style(crate::scrollbar_style)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(7).scroller_width(6)
-                    ))
-                    .width(Fill)
-            )
-            .height(40)
-            .padding([2, 8])
-            .width(Fill)
-            .style(|_| surface(0x1c1d21)),
+            container(heading)
+                .height(34)
+                .align_y(iced::Center)
+                .padding([2, 8])
+                .width(Fill)
+                .style(|_| surface(0x1c1d21)),
             self.document_tabs(),
             self.file_breadcrumbs(&file.path),
             container(
@@ -575,6 +586,7 @@ impl App {
                     .width(Fill)
             )
             .height(40)
+            .align_y(iced::Center)
             .padding([2, 8])
             .width(Fill)
             .style(|_| surface(0x1c1d21)),
@@ -612,7 +624,7 @@ impl App {
             );
         }
         let editor = iced::widget::responsive(move |size| {
-            let visible = (((size.height - 16.0) / EDITOR_LINE).floor() as usize).max(1);
+            let visible = (((size.height - 26.0) / EDITOR_LINE).floor() as usize).max(1);
             let top = file
                 .top
                 .min(file.content.line_count().saturating_sub(visible));
@@ -672,7 +684,7 @@ impl App {
             let viewport = (size.width - gutter_width - if bottom > 0 { 10. } else { 0. }).max(40.);
             // ponytail: a monospace upper bound avoids measuring every shaped glyph;
             // use renderer text metrics if proportional code fonts are added.
-            let content_width = (file.max_columns as f32 * 13. + 24.).max(viewport);
+            let content_width = (file.max_columns as f32 * 8. + 24.).max(viewport);
             let code = text_editor(&file.content)
                 .id("kestrel-code-editor")
                 .font(MONO)
@@ -685,6 +697,13 @@ impl App {
                 )))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .on_action(move |action| Message::Edit(action, visible))
+                .style(|_, _| text_editor::Style {
+                    background: color(0x151619).into(),
+                    border: iced::Border::default(),
+                    placeholder: color(0x798493),
+                    value: color(0xd8dfed),
+                    selection: color(0x3b4266),
+                })
                 .highlight(extension, iced::highlighter::Theme::Base16Mocha);
             let editor = row![
                 container(gutter)
@@ -695,9 +714,13 @@ impl App {
                     .style(|_| surface(0x181a20)),
                 container(
                     scrollable(code)
+                        .id("kestrel-code-scroll")
                         .style(crate::scrollbar_style)
                         .direction(scrollable::Direction::Horizontal(
-                            scrollable::Scrollbar::new().width(8).scroller_width(7)
+                            scrollable::Scrollbar::new()
+                                .width(8)
+                                .scroller_width(6)
+                                .spacing(2)
                         ))
                         .width(Fill)
                         .height(Fill)
@@ -732,6 +755,9 @@ impl App {
                     .into()
             }
         });
+        let editor = iced::widget::mouse_area(editor)
+            .on_enter(Message::EditorHovered(true))
+            .on_exit(Message::EditorHovered(false));
         if self.compare {
             let disk = file.external.as_deref().unwrap_or(&file.disk);
             let available = (self.window_size.width
@@ -795,28 +821,40 @@ impl App {
             );
         }
         let position = file.content.cursor().position;
-        pane.push(
-            container(
-                row![
-                    quiet(
-                        format!("Problems {}", file.checks.len() + file.lint.len()),
-                        Message::Problems
-                    ),
-                    space::horizontal(),
-                    text(format!(
-                        "Ln {}, Col {}    UTF-8",
-                        position.line + 1,
-                        position.column + 1
-                    ))
-                    .size(11)
-                    .color(color(0xa0a7b4))
-                ]
-                .align_y(iced::Center),
-            )
-            .padding([1, 8])
-            .width(Fill)
-            .style(|_| surface(0x1b1c20)),
+        container(
+            pane.push(
+                container(
+                    row![
+                        quiet(
+                            format!("Problems {}", file.checks.len() + file.lint.len()),
+                            Message::Problems
+                        ),
+                        space::horizontal(),
+                        text(format!(
+                            "Ln {}, Col {}    UTF-8",
+                            position.line + 1,
+                            position.column + 1
+                        ))
+                        .size(11)
+                        .color(color(0xa0a7b4))
+                    ]
+                    .align_y(iced::Center),
+                )
+                .padding([1, 8])
+                .width(Fill)
+                .style(|_| surface(0x1b1c20)),
+            ),
         )
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .style(|_| {
+            surface(0x151619).border(iced::Border {
+                width: 1.,
+                color: color(0x2c2f38),
+                ..Default::default()
+            })
+        })
         .into()
     }
 }

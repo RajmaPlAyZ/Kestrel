@@ -129,37 +129,31 @@ impl Hash for TerminalSubscriptionData {
 fn terminal_subscription_stream(data: &TerminalSubscriptionData) -> BoxStream<'static, Event> {
     let id = data.id;
     let event_receiver = data.event_receiver.clone();
-    iced::stream::channel(1000, async move |mut output| {
-        let mut shutdown = false;
-        loop {
-            let mut event_receiver = event_receiver.lock().await;
-            match event_receiver.recv().await {
-                Some(event) => {
-                    if let AlacrittyEvent::Exit = event {
-                        shutdown = true
-                    };
-
-                    output
-                        .send(Event::BackendCall(
-                            id,
-                            backend::Command::ProcessAlacrittyEvent(event),
-                        ))
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!(
-                                "iced_term stream {}: sending BackendEventReceived event is failed",
-                                id
-                            )
-                        });
+    iced::stream::channel(1000, async move |mut output| loop {
+        let mut event_receiver = event_receiver.lock().await;
+        match event_receiver.recv().await {
+            Some(event) => {
+                let exited = matches!(event, AlacrittyEvent::Exit);
+                if output
+                    .send(Event::BackendCall(
+                        id,
+                        backend::Command::ProcessAlacrittyEvent(event),
+                    ))
+                    .await
+                    .is_err()
+                    || exited
+                {
+                    break;
                 }
-                None => {
-                    if !shutdown {
-                        panic!(
-                            "iced_term stream {}: terminal event channel closed unexpected",
-                            id
-                        );
-                    }
-                }
+            }
+            None => {
+                let _ = output
+                    .send(Event::BackendCall(
+                        id,
+                        backend::Command::ProcessAlacrittyEvent(AlacrittyEvent::Exit),
+                    ))
+                    .await;
+                break;
             }
         }
     })

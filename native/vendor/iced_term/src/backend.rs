@@ -176,7 +176,7 @@ impl Backend {
 
         let term = Arc::new(FairMutex::new(term));
 
-        let pty_event_loop = EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
+        let pty_event_loop = EventLoop::new(term.clone(), event_proxy, pty, true, false)?;
 
         let notifier = Notifier(pty_event_loop.channel());
 
@@ -201,6 +201,7 @@ impl Backend {
                     Event::Exit => {
                         action = Action::Shutdown;
                     }
+                    Event::ChildExit(code) => action = Action::Exited(code),
                     Event::Title(title) => {
                         action = Action::ChangeTitle(title);
                     }
