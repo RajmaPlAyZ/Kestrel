@@ -10,6 +10,7 @@ pub(crate) fn shell() -> PathBuf {
     if let Some(path) = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .filter(|path| path.is_absolute())
         .map(|dir| dir.join("pwsh.exe"))
         .find(|path| path.is_file())
     {

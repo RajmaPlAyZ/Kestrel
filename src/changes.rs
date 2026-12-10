@@ -1,14 +1,18 @@
 //! Project-wide session snapshots, independent of which agent or editor writes a file.
+use crate::process::{CommandOutput, HELPER_TIMEOUT};
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
 };
 
 const LIMIT: u64 = 2 * 1024 * 1024;
+const TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
+const FILE_COUNT_LIMIT: usize = 20_000;
 #[derive(Debug, Clone)]
 pub struct File {
     pub bytes: Option<Arc<Vec<u8>>>,
@@ -16,7 +20,7 @@ pub struct File {
     modified: Option<std::time::SystemTime>,
 }
 #[derive(Debug, Clone, Default)]
-pub struct Snapshot(pub BTreeMap<PathBuf, File>);
+pub struct Snapshot(pub BTreeMap<PathBuf, File>, pub bool);
 #[derive(Debug, Clone)]
 pub struct Change {
     pub path: PathBuf,
@@ -52,8 +56,19 @@ fn ignored(path: &Path) -> bool {
     })
 }
 
-fn collect(root: &Path, dir: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+fn collect(
+    root: &Path,
+    dir: &Path,
+    paths: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("Project exceeds the directory depth limit (64).".into());
+    }
     for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        if paths.len() >= FILE_COUNT_LIMIT {
+            return Err("Project exceeds the snapshot file limit (20,000).".into());
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         if ignored(path.strip_prefix(root).map_err(|e| e.to_string())?) {
@@ -64,7 +79,7 @@ fn collect(root: &Path, dir: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(),
             continue;
         }
         if metadata.is_dir() {
-            collect(root, &path, paths)?;
+            collect(root, &path, paths, depth + 1)?;
         } else if metadata.is_file() {
             paths.insert(path.strip_prefix(root).unwrap().to_owned());
         }
@@ -73,19 +88,36 @@ fn collect(root: &Path, dir: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(),
 }
 
 pub fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String> {
+    scan_with_budget(root, previous, TOTAL_LIMIT)
+}
+
+fn scan_with_budget(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    mut budget: u64,
+) -> Result<Snapshot, String> {
     let mut paths = BTreeSet::new();
     // Git honors the project's ignore rules; non-Git projects use a recursive walk.
-    let git = Command::new("git")
-        .current_dir(root)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .creation_flags(crate::runtime::NO_WINDOW)
-        .output();
+    let git = crate::project_files::git_path()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Git for Windows was not found",
+            )
+        })
+        .and_then(|executable| {
+            Command::new(executable)
+                .current_dir(root)
+                .args([
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ])
+                .creation_flags(crate::runtime::NO_WINDOW)
+                .bounded_output(HELPER_TIMEOUT)
+        });
     if let Some(output) = git.as_ref().ok().filter(|o| o.status.success()) {
         let names = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
         paths.extend(
@@ -102,8 +134,13 @@ pub fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String
                 }),
         );
     } else {
-        collect(root, root, &mut paths)?;
+        collect(root, root, &mut paths, 0)?;
     }
+    if paths.len() > FILE_COUNT_LIMIT {
+        return Err("Project exceeds the snapshot file limit (20,000).".into());
+    }
+    let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let mut limited = false;
     let mut files = BTreeMap::new();
     for relative in paths {
         let path = root.join(&relative);
@@ -118,26 +155,36 @@ pub fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String
         // Reject paths traversing junctions out of the workspace.
         if !fs::canonicalize(&path)
             .map_err(|e| e.to_string())?
-            .starts_with(fs::canonicalize(root).map_err(|e| e.to_string())?)
+            .starts_with(&canonical_root)
         {
             continue;
         }
         let modified = metadata.modified().ok();
-        if let Some(old) = previous.and_then(|s| s.0.get(&relative)) {
-            if old.len == metadata.len() && old.modified == modified {
-                files.insert(relative, old.clone());
-                continue;
-            }
-        }
-        let bytes = if metadata.len() <= LIMIT {
-            match fs::read(&path) {
-                Ok(bytes) => Some(Arc::new(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.to_string()),
+        let bytes = if metadata.len() <= LIMIT && metadata.len() <= budget {
+            if let Some(old) = previous.and_then(|s| s.0.get(&relative)).filter(|old| {
+                old.len == metadata.len() && old.modified == modified && old.bytes.is_some()
+            }) {
+                old.bytes.clone()
+            } else {
+                let file = match fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let mut bytes = Vec::new();
+                file.take(LIMIT.min(budget) + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                (bytes.len() as u64 <= LIMIT.min(budget)).then(|| Arc::new(bytes))
             }
         } else {
             None
         };
+        if let Some(bytes) = &bytes {
+            budget -= bytes.len() as u64;
+        } else if metadata.len() <= LIMIT {
+            limited = true;
+        }
         files.insert(
             relative,
             File {
@@ -147,7 +194,7 @@ pub fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String
             },
         );
     }
-    Ok(Snapshot(files))
+    Ok(Snapshot(files, limited))
 }
 
 fn equal(a: &File, b: &File) -> bool {
@@ -272,11 +319,6 @@ pub fn undo(root: &Path, change: &Change) -> Result<(), String> {
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
         return Err("Cannot undo a linked file.".into());
     }
-    let current = match fs::read(&path) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
     let expected = match &change.after {
         Some(f) => Some(
             f.bytes
@@ -286,22 +328,16 @@ pub fn undo(root: &Path, change: &Change) -> Result<(), String> {
         ),
         None => None,
     };
-    if current.as_deref() != expected {
-        return Err(format!(
-            "{} changed again; refresh before undoing.",
-            change.path.display()
-        ));
-    }
-    match &change.before {
-        Some(file) => crate::runtime::replace_file(
-            &path,
+    let replacement = match &change.before {
+        Some(file) => Some(
             file.bytes
                 .as_ref()
-                .ok_or("This file is too large to undo.")?,
-        )
-        .map_err(|e| e.to_string()),
-        None => fs::remove_file(&path).map_err(|e| e.to_string()),
-    }
+                .ok_or("This file is too large or outside the memory budget to undo.")?
+                .as_slice(),
+        ),
+        None => None,
+    };
+    crate::file_safety::change(&path, expected, replacement).map_err(|error| error.to_string())
 }
 
 impl crate::App {
@@ -518,6 +554,26 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshots_bound_retained_content_and_report_partial_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "12345678").unwrap();
+        fs::write(dir.path().join("b.txt"), "abcdefgh").unwrap();
+        let snapshot = scan_with_budget(dir.path(), None, 8).unwrap();
+        assert!(snapshot.1);
+        assert_eq!(
+            snapshot
+                .0
+                .values()
+                .filter_map(|file| file.bytes.as_ref())
+                .map(|bytes| bytes.len())
+                .sum::<usize>(),
+            8
+        );
+        let cached = scan_with_budget(dir.path(), Some(&snapshot), 8).unwrap();
+        assert!(cached.1);
+        assert_eq!(cached.0.len(), 2);
+    }
     #[test]
     fn tracks_multiple_writers_creations_deletions_and_reverts() {
         let dir = tempfile::tempdir().unwrap();

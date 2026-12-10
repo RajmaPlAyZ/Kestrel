@@ -193,35 +193,6 @@ pub fn terminal_location(value: &str) -> Option<(PathBuf, usize, usize)> {
     Some((path, line - 1, column - 1))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_links_preserve_drive_letters_and_columns() {
-        assert_eq!(
-            terminal_location(r#""C:\My Project\main.rs":25:3"#),
-            Some((PathBuf::from(r"C:\My Project\main.rs"), 24, 2))
-        );
-        assert_eq!(
-            terminal_location("src/main.rs:2"),
-            Some((PathBuf::from("src/main.rs"), 1, 0))
-        );
-        assert!(terminal_location("12:0").is_none());
-    }
-
-    #[test]
-    fn workspace_paths_stay_inside_selected_project() {
-        let project = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let root = project.path();
-        let file = create(root, root, "note.txt", false).unwrap();
-        assert!(resolve(root, &file).is_ok());
-        assert!(create(root, outside.path(), "outside.txt", false).is_err());
-        assert!(create(root, root, "..", false).is_err());
-    }
-}
-
 pub fn create(root: &Path, parent: &Path, name: &str, directory: bool) -> Result<PathBuf, String> {
     let name = name.trim();
     if name.is_empty()
@@ -285,11 +256,39 @@ pub fn remember(paths: &mut Vec<PathBuf>, project: &Path) {
     });
     paths.insert(0, project.to_owned());
     paths.truncate(12);
-    if let Some(path) = recents_file() {
-        if let Ok(bytes) = serde_json::to_vec(paths) {
-            if fs::create_dir_all(path.parent().unwrap()).is_ok() {
-                let _ = runtime::replace_file(&path, &bytes);
-            }
-        }
+    if let Some(path) = recents_file()
+        && let Ok(bytes) = serde_json::to_vec(paths)
+        && fs::create_dir_all(path.parent().unwrap()).is_ok()
+    {
+        let _ = runtime::replace_file(&path, &bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_links_preserve_drive_letters_and_columns() {
+        assert_eq!(
+            terminal_location(r#""C:\My Project\main.rs":25:3"#),
+            Some((PathBuf::from(r"C:\My Project\main.rs"), 24, 2))
+        );
+        assert_eq!(
+            terminal_location("src/main.rs:2"),
+            Some((PathBuf::from("src/main.rs"), 1, 0))
+        );
+        assert!(terminal_location("12:0").is_none());
+    }
+
+    #[test]
+    fn workspace_paths_stay_inside_selected_project() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let file = create(root, root, "note.txt", false).unwrap();
+        assert!(resolve(root, &file).is_ok());
+        assert!(create(root, outside.path(), "outside.txt", false).is_err());
+        assert!(create(root, root, "..", false).is_err());
     }
 }

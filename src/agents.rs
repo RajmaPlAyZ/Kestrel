@@ -1,3 +1,4 @@
+use crate::process::{CommandOutput, HELPER_TIMEOUT};
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::ffi::OsStr;
@@ -93,13 +94,13 @@ pub(crate) fn locate(executable: &str) -> Option<PathBuf> {
         return None;
     }
 
-    if executable.eq_ignore_ascii_case("opencode") {
-        if let Some(appdata) = env::var_os("APPDATA") {
-            let binary =
-                PathBuf::from(appdata).join(r"npm\node_modules\@opencode\cli\bin\opencode.exe");
-            if binary.is_file() {
-                return Some(binary);
-            }
+    if executable.eq_ignore_ascii_case("opencode")
+        && let Some(appdata) = env::var_os("APPDATA")
+    {
+        let binary =
+            PathBuf::from(appdata).join(r"npm\node_modules\@opencode\cli\bin\opencode.exe");
+        if binary.is_file() {
+            return Some(binary);
         }
     }
 
@@ -151,7 +152,7 @@ pub(crate) fn locate(executable: &str) -> Option<PathBuf> {
         ])
         .creation_flags(crate::pty::NO_WINDOW)
         .stdin(Stdio::null())
-        .output()
+        .bounded_output(HELPER_TIMEOUT)
         .ok()?;
     let location = String::from_utf8_lossy(&package.stdout);
     let location = Path::new(location.trim());
@@ -201,14 +202,23 @@ fn program_and_args(path: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
     )
 }
 
-fn endpoint(raw: &str) -> Result<(), String> {
+pub(crate) fn endpoint(raw: &str) -> Result<(), String> {
     let url = url::Url::parse(raw).map_err(|_| "Enter a valid HTTP or HTTPS URL.".to_string())?;
-    if !matches!(url.scheme(), "http" | "https")
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err("Use an HTTP or HTTPS URL without embedded credentials.".into());
+        return Err(
+            "Use HTTPS for remote services, or HTTP on localhost, without embedded credentials."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -294,7 +304,7 @@ pub(crate) fn open_code_major(path: &Path, cwd: &Path) -> Result<u32, String> {
         .current_dir(cwd)
         .creation_flags(crate::pty::NO_WINDOW)
         .stdin(Stdio::null())
-        .output()
+        .bounded_output(HELPER_TIMEOUT)
         .map_err(|error| format!("Could not check OpenCode: {error}"))?;
     if !output.status.success() {
         return Err(
@@ -403,28 +413,28 @@ impl Launch {
                 .chain(env::split_paths(&inherited));
             command.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
         }
-        if let Some(config) = config {
-            if !config.as_object().is_some_and(Map::is_empty) {
-                // The server reads opencode.json from its XDG config directory.
-                // A separate profile lets different tabs keep their own config.
-                let json = config.to_string();
-                let mut hash = DefaultHasher::new();
-                json.hash(&mut hash);
-                let profile = data
-                    .join("opencode-profiles")
-                    .join(format!("{:016x}", hash.finish()));
-                let directory = profile.join("opencode");
-                fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-                let path = directory.join("opencode.json");
-                if !fs::read_to_string(&path).is_ok_and(|current| current == json) {
-                    crate::runtime::replace_file(&path, json.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                }
-                command.env("XDG_CONFIG_HOME", profile);
-                command.env_remove("OPENCODE_CONFIG");
-                command.env_remove("OPENCODE_CONFIG_CONTENT");
-                command.env_remove("OPENCODE_CONFIG_DIR");
+        if let Some(config) = config
+            && !config.as_object().is_some_and(Map::is_empty)
+        {
+            // The server reads opencode.json from its XDG config directory.
+            // A separate profile lets different tabs keep their own config.
+            let json = config.to_string();
+            let mut hash = DefaultHasher::new();
+            json.hash(&mut hash);
+            let profile = data
+                .join("opencode-profiles")
+                .join(format!("{:016x}", hash.finish()));
+            let directory = profile.join("opencode");
+            fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            let path = directory.join("opencode.json");
+            if !fs::read_to_string(&path).is_ok_and(|current| current == json) {
+                crate::runtime::replace_file(&path, json.as_bytes())
+                    .map_err(|error| error.to_string())?;
             }
+            command.env("XDG_CONFIG_HOME", profile);
+            command.env_remove("OPENCODE_CONFIG");
+            command.env_remove("OPENCODE_CONFIG_CONTENT");
+            command.env_remove("OPENCODE_CONFIG_DIR");
         }
         Ok(command)
     }
@@ -485,7 +495,7 @@ pub(crate) fn install(id: &str) -> Result<(), String> {
                     ])
                     .creation_flags(crate::pty::NO_WINDOW)
                     .stdin(Stdio::null())
-                    .output()
+                    .bounded_output(crate::process::INSTALL_TIMEOUT)
                     .map_err(|e| e.to_string())?;
                 install_result(node)?;
             }
@@ -529,7 +539,7 @@ pub(crate) fn install(id: &str) -> Result<(), String> {
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .creation_flags(crate::pty::NO_WINDOW)
                 .stdin(Stdio::null())
-                .output()
+                .bounded_output(crate::process::INSTALL_TIMEOUT)
                 .map_err(|e| e.to_string())?;
             return install_result(result);
         }
@@ -538,7 +548,7 @@ pub(crate) fn install(id: &str) -> Result<(), String> {
     let result = command
         .creation_flags(crate::pty::NO_WINDOW)
         .stdin(Stdio::null())
-        .output()
+        .bounded_output(crate::process::INSTALL_TIMEOUT)
         .map_err(|e| e.to_string())?;
     install_result(result)
 }
@@ -570,6 +580,12 @@ mod discovery_tests {
     use super::*;
     #[test]
     fn installers_are_allowlisted_and_debug_prompts_are_arguments() {
+        assert!(endpoint("https://example.test/v1").is_ok());
+        assert!(endpoint("http://localhost:11434/v1").is_ok());
+        assert!(endpoint("http://127.0.0.1:11434").is_ok());
+        assert!(endpoint("http://[::1]:11434").is_ok());
+        assert!(endpoint("http://example.test/v1").is_err());
+        assert!(endpoint("https://user:secret@example.test").is_err());
         assert!(installation("claude").is_some());
         assert!(installation("unknown;cmd").is_none());
         let launch = Launch {
@@ -628,9 +644,20 @@ pub(crate) fn launch_managed(
     let pane_path = env::join_paths(directories).map_err(|error| error.to_string())?;
     let pane_path = format!("PATH={}", pane_path.to_string_lossy());
     client.wait_until_ready()?;
+    let workspace = match client.workspace()? {
+        Some(workspace) => workspace,
+        None => {
+            client.open_shell(None)?;
+            client
+                .workspace()?
+                .ok_or("The runtime did not create its first workspace.")?
+        }
+    };
     let tab = client.request(&[
         "tab",
         "create",
+        "--workspace",
+        &workspace,
         "--label",
         label,
         "--cwd",
@@ -738,10 +765,10 @@ fn discovery_dirs() -> Vec<PathBuf> {
         ("USERPROFILE", r".local\share\uv\tools"),
         ("USERPROFILE", r".local\share\pipx\venvs"),
     ] {
-        if let Some(base) = env::var_os(variable) {
-            if let Ok(entries) = fs::read_dir(PathBuf::from(base).join(relative)) {
-                dirs.extend(entries.flatten().map(|entry| entry.path().join("Scripts")));
-            }
+        if let Some(base) = env::var_os(variable)
+            && let Ok(entries) = fs::read_dir(PathBuf::from(base).join(relative))
+        {
+            dirs.extend(entries.flatten().map(|entry| entry.path().join("Scripts")));
         }
     }
     dirs
@@ -754,7 +781,7 @@ fn registry_commands() -> (Vec<PathBuf>, Vec<PathBuf>) {
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(crate::pty::NO_WINDOW)
         .stdin(Stdio::null())
-        .output();
+        .bounded_output(HELPER_TIMEOUT);
     let Some(data) = result
         .ok()
         .filter(|r| r.status.success())

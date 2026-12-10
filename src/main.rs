@@ -4,8 +4,10 @@ mod agents;
 mod changes;
 mod diagnostics;
 mod editor;
+mod file_safety;
 mod git;
 mod icons;
+mod process;
 mod project;
 mod project_files;
 mod pty;
@@ -26,13 +28,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const RUNTIME: &[u8] = include_bytes!(env!("KESTREL_EMBEDDED_RUNTIME"));
-// Set by build.rs: "1" when the embedded runtime is only a placeholder
-// because herdr could not be located or built on this machine.
-const fn runtime_is_placeholder(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 1 && bytes[0] == b'1'
-}
-const RUNTIME_IS_PLACEHOLDER: bool = runtime_is_placeholder(env!("KESTREL_RUNTIME_STUB"));
 const LOGO: &[u8] = include_bytes!("../assets/kestrel.png");
 const MONO: Font = Font::with_name("Cascadia Mono");
 
@@ -50,6 +45,11 @@ fn configure_graphics_backend() {
 }
 
 fn main() -> iced::Result {
+    if std::env::args().nth(1).as_deref() == Some("--runtime-smoke") {
+        let result = runtime::smoke(RUNTIME);
+        eprintln!("Runtime smoke: {result:?}");
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     configure_graphics_backend();
     eprintln!("kestrel-native: main entered");
     let result = iced::application(App::boot, App::update, App::view)
@@ -227,6 +227,8 @@ enum Message {
     GoTo(usize, usize),
     Problems,
     LintFile,
+    LintConfirmed(PathBuf, PathBuf, String, bool),
+    FileRead(PathBuf, u64, u64, Option<String>, Result<String, String>),
     Linted(PathBuf, String, Result<Vec<diagnostics::Problem>, String>),
     Diagnostics(PathBuf, String, Vec<diagnostics::Problem>),
     Save,
@@ -787,11 +789,11 @@ impl App {
                 }
             }
             Message::HotReload => {
-                if let Some(file) = self.active_file_mut() {
-                    if let Err(e) = file.save() {
-                        self.notice = e;
-                        return Task::none();
-                    }
+                if let Some(file) = self.active_file_mut()
+                    && let Err(e) = file.save()
+                {
+                    self.notice = e;
+                    return Task::none();
                 }
                 self.change_due = Instant::now();
                 self.notice="Saved · reloading editor and diagnostics; the project's dev server handles app hot reload".into();
@@ -833,9 +835,14 @@ impl App {
                             if initial {
                                 self.change_baseline = Some(report.snapshot.clone());
                             }
+                            let limited = report.snapshot.1
+                                || self
+                                    .change_baseline
+                                    .as_ref()
+                                    .is_some_and(|snapshot| snapshot.1);
                             self.change_snapshot = Some(report.snapshot);
                             self.changes = report.changes;
-                            self.change_error = None;
+                            self.change_error = limited.then(|| "Snapshot memory limit reached (64 MiB). Some previews and undo are unavailable.".into());
                         }
                         Err(error) => self.change_error = Some(error),
                     }
@@ -900,23 +907,24 @@ impl App {
             }
             Message::UndoChangesConfirmed(..) => {}
             Message::RevealFolder(path) => {
-                if let Some(root) = &self.project {
-                    if path.starts_with(root) && path.is_dir() {
-                        let folders: Vec<_> = path
-                            .ancestors()
-                            .take_while(|p| p.starts_with(root))
-                            .map(|p| p.to_owned())
-                            .collect();
-                        for folder in folders.into_iter().rev() {
-                            if let Err(error) = self.tree.refresh(&folder) {
-                                self.notice = error;
-                                break;
-                            }
+                if let Some(root) = &self.project
+                    && path.starts_with(root)
+                    && path.is_dir()
+                {
+                    let folders: Vec<_> = path
+                        .ancestors()
+                        .take_while(|p| p.starts_with(root))
+                        .map(|p| p.to_owned())
+                        .collect();
+                    for folder in folders.into_iter().rev() {
+                        if let Err(error) = self.tree.refresh(&folder) {
+                            self.notice = error;
+                            break;
                         }
-                        self.tree.selected = Some(path);
-                        self.sidebar = true;
-                        self.sidebar_page = SidebarPage::Files;
                     }
+                    self.tree.selected = Some(path);
+                    self.sidebar = true;
+                    self.sidebar_page = SidebarPage::Files;
                 }
             }
             Message::SidebarPage(page) => {
@@ -993,10 +1001,9 @@ impl App {
             Message::RuntimeRenameSave => {
                 if self.runtime_rename.as_ref().is_some_and(|(_, label)| {
                     !label.trim().is_empty() && !label.chars().any(char::is_control)
-                }) {
-                    if let Some((tab, label)) = self.runtime_rename.take() {
-                        return self.runtime_action(RuntimeOperation::Rename(tab, label));
-                    }
+                }) && let Some((tab, label)) = self.runtime_rename.take()
+                {
+                    return self.runtime_action(RuntimeOperation::Rename(tab, label));
                 }
             }
             Message::RuntimeRenameCancel => self.runtime_rename = None,
@@ -1060,22 +1067,22 @@ impl App {
                 self.menu = Some(Menu::Explorer);
             }
             Message::RuntimePoll => {
-                if !self.polling_runtime {
-                    if let (Some(runtime), Some(project)) = (&self.runtime, self.project.clone()) {
-                        self.polling_runtime = true;
-                        let client = runtime::RuntimeClient::new(runtime, &project);
-                        return Task::perform(
-                            async move {
-                                let inventory =
-                                    tokio::task::spawn_blocking(move || client.inventory().ok())
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                (project, inventory)
-                            },
-                            |(project, inventory)| Message::RuntimeStatus(project, inventory),
-                        );
-                    }
+                if !self.polling_runtime
+                    && let (Some(runtime), Some(project)) = (&self.runtime, self.project.clone())
+                {
+                    self.polling_runtime = true;
+                    let client = runtime::RuntimeClient::new(runtime, &project);
+                    return Task::perform(
+                        async move {
+                            let inventory =
+                                tokio::task::spawn_blocking(move || client.inventory().ok())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                            (project, inventory)
+                        },
+                        |(project, inventory)| Message::RuntimeStatus(project, inventory),
+                    );
                 }
             }
             Message::RuntimeStatus(project, inventory) => {
@@ -1338,10 +1345,10 @@ impl App {
                 self.follow = !self.follow;
             }
             Message::RefreshFiles => {
-                if let Some(root) = &self.project {
-                    if let Err(error) = self.tree.refresh(root) {
-                        self.notice = error;
-                    }
+                if let Some(root) = &self.project
+                    && let Err(error) = self.tree.refresh(root)
+                {
+                    self.notice = error;
                 }
             }
             Message::ToggleFiles => self.files_open = !self.files_open,
@@ -1481,16 +1488,16 @@ impl App {
                 return self.update(Message::FileClosed(path, true));
             }
             Message::FileClosed(path, confirmed) => {
-                if confirmed {
-                    if let Some(index) = self.documents.iter().position(|file| file.path == path) {
-                        self.documents.remove(index);
-                        if self.active_document.as_ref() == Some(&path) {
-                            self.active_document = self
-                                .documents
-                                .get(index)
-                                .or_else(|| self.documents.last())
-                                .map(|file| file.path.clone());
-                        }
+                if confirmed
+                    && let Some(index) = self.documents.iter().position(|file| file.path == path)
+                {
+                    self.documents.remove(index);
+                    if self.active_document.as_ref() == Some(&path) {
+                        self.active_document = self
+                            .documents
+                            .get(index)
+                            .or_else(|| self.documents.last())
+                            .map(|file| file.path.clone());
                     }
                 }
             }
@@ -1529,18 +1536,59 @@ impl App {
                     let source = file.content.text();
                     return Task::perform(
                         async move {
-                            tokio::task::spawn_blocking(move || {
-                                let result = diagnostics::eslint(&root, &path, &source);
-                                (path, source, result)
-                            })
-                            .await
-                            .ok()
+                            let confirmed = rfd::AsyncMessageDialog::new().set_title("Run project code")
+                            .set_description("ESLint executes JavaScript from this project and its dependencies with your account's permissions. Run it only if you trust this project.")
+                            .set_buttons(rfd::MessageButtons::YesNo).show().await == rfd::MessageDialogResult::Yes;
+                            (root, path, source, confirmed)
                         },
-                        |result| match result {
-                            Some((path, source, issues)) => Message::Linted(path, source, issues),
-                            None => Message::Notice("The lint job did not finish."),
+                        |(root, path, source, confirmed)| {
+                            Message::LintConfirmed(root, path, source, confirmed)
                         },
                     );
+                }
+            }
+            Message::LintConfirmed(root, path, source, true)
+                if self.project.as_ref() == Some(&root) =>
+            {
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let result = diagnostics::eslint(&root, &path, &source);
+                            (path, source, result)
+                        })
+                        .await
+                        .ok()
+                    },
+                    |result| match result {
+                        Some((path, source, issues)) => Message::Linted(path, source, issues),
+                        None => Message::Notice("The lint job did not finish."),
+                    },
+                );
+            }
+            Message::LintConfirmed(..) => {}
+            Message::FileRead(path, id, version, expected, result) => {
+                if let Some(file) = self
+                    .documents
+                    .iter_mut()
+                    .find(|file| file.path == path && file.id == id && file.read_version == version)
+                {
+                    file.refreshing = false;
+                    let force = expected.is_some_and(|text| file.content.text() == text);
+                    match result.and_then(|current| {
+                        file.apply_disk(current, force)
+                            .map_err(|error| error.to_string())
+                    }) {
+                        Ok(true) if self.active_document.as_ref() == Some(&path) => {
+                            self.notice = "File updated from disk.".into()
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            file.conflict = true;
+                            if self.active_document.as_ref() == Some(&path) {
+                                self.notice = format!("File on disk unavailable. {error}");
+                            }
+                        }
+                    }
                 }
             }
             Message::Linted(path, source, result) => match result {
@@ -1558,13 +1606,13 @@ impl App {
                 Err(error) => self.notice = error,
             },
             Message::Paste(path, Some(value)) => {
-                if self.active_document.as_ref() == Some(&path) {
-                    if let Some(file) = self.active_file_mut() {
-                        file.edit(
-                            text_editor::Action::Edit(text_editor::Edit::Paste(value.into())),
-                            file.visible,
-                        );
-                    }
+                if self.active_document.as_ref() == Some(&path)
+                    && let Some(file) = self.active_file_mut()
+                {
+                    file.edit(
+                        text_editor::Action::Edit(text_editor::Edit::Paste(value.into())),
+                        file.visible,
+                    );
                 }
             }
             Message::Paste(_, None) => {}
@@ -1608,58 +1656,66 @@ impl App {
                 if self.sidebar_page == SidebarPage::Git
                     && !self.git_polling
                     && Instant::now() >= self.git_due
+                    && let Some(root) = self.project.clone()
                 {
-                    if let Some(root) = self.project.clone() {
-                        self.git_polling = true;
-                        let generation = self.change_generation;
-                        checks.push(Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || git::status(&root))
-                                    .await
-                                    .unwrap_or_else(|e| Err(e.to_string()))
-                            },
-                            move |result| Message::GitStatus(generation, result),
-                        ));
-                    }
-                }
-                if !self.change_polling && Instant::now() >= self.change_due {
-                    if let Some(root) = self.project.clone() {
-                        self.change_polling = true;
-                        let baseline = self.change_baseline.clone();
-                        let previous = self.change_snapshot.clone();
-                        let initial = baseline.is_none();
-                        let generation = self.change_generation;
-                        checks.push(Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    let snapshot = changes::scan(&root, previous.as_ref())?;
-                                    Ok(changes::report(
-                                        baseline.as_ref().unwrap_or(&snapshot),
-                                        snapshot.clone(),
-                                    ))
-                                })
+                    self.git_polling = true;
+                    let generation = self.change_generation;
+                    checks.push(Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || git::status(&root))
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string()))
-                            },
-                            move |result| Message::ChangesLoaded(generation, initial, result),
-                        ));
-                    }
+                        },
+                        move |result| Message::GitStatus(generation, result),
+                    ));
+                }
+                if !self.change_polling
+                    && Instant::now() >= self.change_due
+                    && let Some(root) = self.project.clone()
+                {
+                    self.change_polling = true;
+                    let baseline = self.change_baseline.clone();
+                    let previous = self.change_snapshot.clone();
+                    let initial = baseline.is_none();
+                    let generation = self.change_generation;
+                    checks.push(Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let snapshot = changes::scan(&root, previous.as_ref())?;
+                                Ok(changes::report(
+                                    baseline.as_ref().unwrap_or(&snapshot),
+                                    snapshot.clone(),
+                                ))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        move |result| Message::ChangesLoaded(generation, initial, result),
+                    ));
                 }
                 for file in &mut self.documents {
                     let force = reload && self.active_document.as_ref() == Some(&file.path);
-                    if force || (!reload && file.changed_on_disk()) {
-                        match file.refresh(force) {
-                            Ok(true) if self.active_document.as_ref() == Some(&file.path) => {
-                                self.notice = "File updated from disk.".into();
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                file.conflict = true;
-                                if self.active_document.as_ref() == Some(&file.path) {
-                                    self.notice = format!("File on disk unavailable. {error}");
-                                }
-                            }
-                        }
+                    if force || (!file.refreshing && !reload && file.changed_on_disk()) {
+                        file.refreshing = true;
+                        file.read_version = file.read_version.wrapping_add(1);
+                        let version = file.read_version;
+                        let path = file.path.clone();
+                        let id = file.id;
+                        let expected = force.then(|| file.content.text());
+                        checks.push(Task::perform(
+                            async move {
+                                let read_path = path.clone();
+                                let result = tokio::task::spawn_blocking(move || {
+                                    Document::read(&read_path).map_err(|error| error.to_string())
+                                })
+                                .await
+                                .unwrap_or_else(|error| Err(error.to_string()));
+                                (path, id, version, expected, result)
+                            },
+                            |(path, id, version, expected, result)| {
+                                Message::FileRead(path, id, version, expected, result)
+                            },
+                        ));
                     }
                     if file.check_at.is_some_and(|due| due <= Instant::now()) {
                         file.check_at = None;
@@ -1686,27 +1742,24 @@ impl App {
                 if reload {
                     self.menu = None;
                 }
-                if !reload {
-                    if let Some(root) = &self.project {
-                        let paths = self.tree.changes(root);
-                        for path in paths.iter().filter(|path| path.is_file()) {
-                            self.recent_changes.retain(|previous| previous != path);
-                            self.recent_changes.push_front(path.clone());
-                        }
+                if !reload && let Some(root) = &self.project {
+                    let paths = self.tree.changes(root);
+                    for path in paths.iter().filter(|path| path.is_file()) {
+                        self.recent_changes.retain(|previous| previous != path);
+                        self.recent_changes.push_front(path.clone());
+                    }
 
-                        if self.follow
-                            && !self.home
-                            && !self.active_file().is_some_and(|file| file.dirty)
-                        {
-                            if let Some(path) = paths.into_iter().find_map(|path| {
-                                let inactive = self.active_document.as_ref() != Some(&path);
-                                (inactive && path.extension().is_some() && path.is_file())
-                                    .then(|| project::resolve(root, &path).ok())
-                                    .flatten()
-                            }) {
-                                checks.push(self.update(Message::OpenFile(path)));
-                            }
-                        }
+                    if self.follow
+                        && !self.home
+                        && !self.active_file().is_some_and(|file| file.dirty)
+                        && let Some(path) = paths.into_iter().find_map(|path| {
+                            let inactive = self.active_document.as_ref() != Some(&path);
+                            (inactive && path.extension().is_some() && path.is_file())
+                                .then(|| project::resolve(root, &path).ok())
+                                .flatten()
+                        })
+                    {
+                        checks.push(self.update(Message::OpenFile(path)));
                     }
                 }
                 return Task::batch(checks);
@@ -1816,14 +1869,13 @@ impl App {
             Launch::DebugAgent(_, prompt) => Some(prompt.clone()),
             _ => None,
         };
-        if is_runtime {
-            if let Some(session) = self
+        if is_runtime
+            && let Some(session) = self
                 .terminals
                 .iter()
                 .find(|session| session.runtime && !session.ended)
-            {
-                return Ok(session.id);
-            }
+        {
+            return Ok(session.id);
         }
         let cwd = self.project.as_ref().ok_or("Open a project first.")?;
         let (name, program, args, env) = match launch {
@@ -2085,11 +2137,7 @@ impl App {
                     .iter()
                     .rposition(|session| !session.ended && session.agent.is_some())
             })
-            .or_else(|| {
-                self.terminals
-                    .iter()
-                    .rposition(|session| !session.ended)
-            });
+            .or_else(|| self.terminals.iter().rposition(|session| !session.ended));
         if let Some(session) = target.and_then(|i| self.terminals.get_mut(i)) {
             session.terminal.handle(iced_term::Command::ProxyToBackend(
                 iced_term::BackendCommand::Write(
@@ -2107,20 +2155,20 @@ impl App {
     fn open_terminal_link(&mut self, link: &str) -> Task<Message> {
         use std::os::windows::process::CommandExt;
         self.menu = None;
-        if let Ok(url) = url::Url::parse(link) {
-            if matches!(url.scheme(), "http" | "https") && url.has_host() {
-                let windows =
-                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-                if let Err(error) =
-                    std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
-                        .arg(url.as_str())
-                        .creation_flags(runtime::NO_WINDOW)
-                        .spawn()
-                {
-                    self.notice = error.to_string();
-                }
-                return Task::none();
+        if let Ok(url) = url::Url::parse(link)
+            && matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+        {
+            let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            if let Err(error) =
+                std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+                    .arg(url.as_str())
+                    .creation_flags(runtime::NO_WINDOW)
+                    .spawn()
+            {
+                self.notice = error.to_string();
             }
+            return Task::none();
         }
         if let (Some(root), Some((path, line, column))) =
             (&self.project, project::terminal_location(link))
@@ -2360,7 +2408,7 @@ impl App {
                 .on_right_press(Message::DismissMenu);
             return stack![frame, backdrop, pin(opaque(self.menu_view(menu))).x(x).y(y)].into();
         }
-        frame.into()
+        frame
     }
 
     fn home_view(&self) -> Element<'_, Message> {
@@ -3376,7 +3424,7 @@ impl App {
             text(match terminal {
                 Some(session) if session.ended => "Stopped",
                 Some(_) => "Connected",
-                None => "Offline",
+                None => "No session",
             })
             .size(12)
             .color(color(if terminal.is_some_and(|session| !session.ended) {
@@ -3420,7 +3468,7 @@ impl App {
                     .style(|_| surface(0x30272b)),
                 );
             }
-            let view: Element<'_, iced_term::Event> = TerminalView::show(&session.terminal).into();
+            let view: Element<'_, iced_term::Event> = TerminalView::show(&session.terminal);
             let (history, offset) = session.terminal.scrollback();
             let history = history.min(i32::MAX as usize) as i32;
             let offset = offset.min(history as usize) as i32;
@@ -3720,14 +3768,6 @@ async fn discard_dialog(title: &'static str, text: &'static str) -> bool {
 }
 
 fn get_runtime(slot: &mut Option<runtime::Runtime>) -> Result<&runtime::Runtime, String> {
-    if RUNTIME_IS_PLACEHOLDER {
-        return Err(
-            "The Kestrel runtime is not available because the herdr binary could not be built \
-             on this machine. Build it with `cargo build` in the herdr folder (requires the \
-             bundled Zig 0.16.0 and Rust 1.96.1), then rebuild Kestrel."
-                .into(),
-        );
-    }
     if slot.is_none() {
         *slot = Some(
             runtime::Runtime::install(RUNTIME, r"Kestrel\Native Preview", false)
@@ -4026,10 +4066,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_confirmed_reload_supersedes_an_older_background_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reload.txt");
+        fs::write(&path, "original").unwrap();
+        let mut document = Document::open(path.clone()).unwrap();
+        let id = document.id;
+        document.read_version = 2;
+        document.refreshing = true;
+        let mut app = App {
+            documents: vec![document],
+            active_document: Some(path.clone()),
+            ..App::default()
+        };
+        drop(app.update(Message::FileRead(
+            path.clone(),
+            id,
+            1,
+            None,
+            Ok("stale read".into()),
+        )));
+        assert_eq!(app.documents[0].content.text(), "original");
+        assert!(app.documents[0].refreshing);
+        drop(app.update(Message::FileRead(
+            path,
+            id,
+            2,
+            Some("original".into()),
+            Ok("newest read".into()),
+        )));
+        assert_eq!(app.documents[0].content.text(), "newest read");
+        assert!(!app.documents[0].refreshing);
+    }
+
+    #[test]
     fn runtime_installs_from_the_embedded_binary() {
-        if RUNTIME_IS_PLACEHOLDER {
-            return;
-        }
+        assert!(RUNTIME.starts_with(b"MZ"));
         let mut slot = None;
         let runtime = get_runtime(&mut slot).unwrap();
         assert!(
@@ -4049,20 +4121,22 @@ mod tests {
 
     #[test]
     fn runtime_tab_menu_renames_the_clicked_tab_instead_of_the_focused_tab() {
-        let mut app = App::default();
-        app.inventory = Some(runtime::RuntimeInventory {
-            tabs: [("first", "Active", true), ("second", "Background", false)]
-                .map(|(id, label, focused)| runtime::RuntimeTab {
-                    tab_id: id.into(),
-                    workspace_id: "workspace".into(),
-                    label: label.into(),
-                    pane_count: 1,
-                    focused,
-                    agent_status: "idle".into(),
-                })
-                .to_vec(),
-            workspaces: Vec::new(),
-        });
+        let mut app = App {
+            inventory: Some(runtime::RuntimeInventory {
+                tabs: [("first", "Active", true), ("second", "Background", false)]
+                    .map(|(id, label, focused)| runtime::RuntimeTab {
+                        tab_id: id.into(),
+                        workspace_id: "workspace".into(),
+                        label: label.into(),
+                        pane_count: 1,
+                        focused,
+                        agent_status: "idle".into(),
+                    })
+                    .to_vec(),
+                workspaces: Vec::new(),
+            }),
+            ..App::default()
+        };
         drop(app.update(Message::RuntimeTabMenu("second".into())));
         assert_eq!(app.menu, Some(Menu::RuntimeTab));
         assert_eq!(app.runtime_menu_tab.as_deref(), Some("second"));
@@ -4084,15 +4158,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = App::default();
         for id in [41, 42] {
-            let mut settings = iced_term::settings::Settings::default();
-            settings.backend = BackendSettings {
-                program: std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-                    .join("System32/cmd.exe")
-                    .to_string_lossy()
-                    .into_owned(),
-                args: vec!["/D".into(), "/Q".into(), "/C".into(), "exit /b 17".into()],
-                env: HashMap::new(),
-                working_directory: Some(directory.path().to_owned()),
+            let settings = iced_term::settings::Settings {
+                backend: BackendSettings {
+                    program: std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                        .join("System32/cmd.exe")
+                        .to_string_lossy()
+                        .into_owned(),
+                    args: vec!["/D".into(), "/Q".into(), "/C".into(), "exit /b 17".into()],
+                    env: HashMap::new(),
+                    working_directory: Some(directory.path().to_owned()),
+                },
+                ..iced_term::settings::Settings::default()
             };
             app.terminals.push(Session {
                 id,

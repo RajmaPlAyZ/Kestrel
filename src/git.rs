@@ -1,4 +1,5 @@
 //! Read-only Git status for the selected project.
+use crate::process::{CommandOutput, HELPER_TIMEOUT};
 use std::os::windows::process::CommandExt;
 use std::{
     path::{Path, PathBuf},
@@ -18,11 +19,13 @@ pub struct Status {
 }
 
 fn output(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let result = Command::new("git")
+    let executable = crate::project_files::git_path()
+        .ok_or("Git for Windows was not found on an absolute PATH entry.")?;
+    let result = Command::new(executable)
         .current_dir(root)
         .args(args)
         .creation_flags(crate::runtime::NO_WINDOW)
-        .output()
+        .bounded_output(HELPER_TIMEOUT)
         .map_err(|e| e.to_string())?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).trim().to_owned());

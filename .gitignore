@@ -47,6 +47,9 @@ Thumbs.db
 src-tauri/
 node_modules/
 dist/
+!herdr/vendor/libghostty-vt/dist/
+!herdr/vendor/libghostty-vt/dist/cmake/
+!herdr/vendor/libghostty-vt/dist/cmake/ghostty-vt-config.cmake.in
 package.json
 package-lock.json
 index.html

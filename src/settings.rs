@@ -317,7 +317,9 @@ impl Settings {
                     key_variable: self.model.key_variable.trim().into(),
                 };
                 if !valid_url(&model.base_url) || model.model_id.is_empty() {
-                    return Err("Enter an HTTP or HTTPS base URL and a model ID.".into());
+                    return Err(
+                        "Enter an HTTPS base URL (or HTTP on localhost) and a model ID.".into(),
+                    );
                 }
                 let mut chars = model.key_variable.bytes();
                 if chars
@@ -366,7 +368,7 @@ impl Settings {
                 } else {
                     let url = self.server_url.trim().to_owned();
                     if !valid_url(&url) {
-                        return Err("Enter a valid HTTP or HTTPS server URL.".into());
+                        return Err("Enter an HTTPS server URL, or HTTP on localhost.".into());
                     }
                     Server::Remote { name, url }
                 };
@@ -600,12 +602,7 @@ fn arguments(value: &str) -> Vec<String> {
 }
 
 fn valid_url(value: &str) -> bool {
-    url::Url::parse(value).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.has_host()
-            && url.username().is_empty()
-            && url.password().is_none()
-    })
+    agents::endpoint(value).is_ok()
 }
 
 fn field<'a>(name: &'static str, value: &str, id: Field) -> iced::widget::Column<'a, Message> {
@@ -653,14 +650,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("test-agent.exe");
         fs::write(&executable, b"launcher fixture").unwrap();
-        let mut settings = Settings::default();
-        settings.preferences = serde_json::from_value(serde_json::json!({
+        let mut settings = Settings { preferences: serde_json::from_value(serde_json::json!({
             "agents": [{"id":"codex", "name":"Workspace agent", "executable":executable,
                 "args":["--profile","a profile with spaces"]}],
             "model":{"baseUrl":"http://localhost:11434/v1", "modelId":"fixture", "keyVariable":""},
             "servers":[{"type":"remote","name":"fixture","url":"https://example.test/mcp"}]
         }))
-        .unwrap();
+        .unwrap(), ..Settings::default() };
         let data = serde_json::to_vec(&settings.preferences).unwrap();
         settings.preferences = serde_json::from_slice(&data).unwrap();
         assert_eq!(

@@ -9,7 +9,10 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -68,6 +71,9 @@ struct EditorSnapshot {
 }
 
 pub(crate) struct Document {
+    pub(crate) id: u64,
+    pub(crate) refreshing: bool,
+    pub(crate) read_version: u64,
     pub(crate) path: PathBuf,
     pub(crate) debug_stop: Option<usize>,
     max_columns: usize,
@@ -83,14 +89,12 @@ pub(crate) struct Document {
     pub(crate) checks: Vec<diagnostics::Problem>,
     pub(crate) lint: Vec<diagnostics::Problem>,
     pub(crate) check_at: Option<Instant>,
-    pub(crate) watcher: Option<(
-        RecommendedWatcher,
-        mpsc::Receiver<notify::Result<notify::Event>>,
-    )>,
+    pub(crate) watcher: Option<RecommendedWatcher>,
+    watch_changed: Arc<AtomicBool>,
 }
 
 impl Document {
-    fn read(path: &Path) -> std::io::Result<String> {
+    pub(crate) fn read(path: &Path) -> std::io::Result<String> {
         use std::io::Read;
         let mut bytes = Vec::new();
         fs::File::open(path)?
@@ -107,18 +111,31 @@ impl Document {
 
     pub(crate) fn open(path: PathBuf) -> std::io::Result<Self> {
         let disk = Self::read(&path)?;
-        let (sender, receiver) = mpsc::channel();
-        let watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.send(event);
+        let watch_changed = Arc::new(AtomicBool::new(false));
+        let changed = watch_changed.clone();
+        let watched_path = path.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if event.as_ref().map_or(true, |event| {
+                event.need_rescan() || event.paths.iter().any(|path| path == &watched_path)
+            }) {
+                changed.store(true, Ordering::Release);
+            }
         })
         .and_then(|mut watcher| {
             watcher.watch(path.parent().unwrap(), RecursiveMode::NonRecursive)?;
-            Ok((watcher, receiver))
+            Ok(watcher)
         })
         .ok();
         let content = text_editor::Content::with_text(&disk);
         let max_columns = max_columns(&disk);
         Ok(Self {
+            id: {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
+            refreshing: false,
+            read_version: 0,
+            watch_changed,
             path,
             debug_stop: None,
             max_columns,
@@ -145,8 +162,13 @@ impl Document {
         Ok(debug_request(&self.path, &self.content.text(), stop))
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh(&mut self, force: bool) -> std::io::Result<bool> {
         let current = Self::read(&self.path)?;
+        self.apply_disk(current, force)
+    }
+
+    pub(crate) fn apply_disk(&mut self, current: String, force: bool) -> std::io::Result<bool> {
         if current == self.disk && !force {
             self.conflict = false;
             self.external = None;
@@ -176,13 +198,7 @@ impl Document {
     }
 
     pub(crate) fn changed_on_disk(&self) -> bool {
-        self.watcher.as_ref().is_none_or(|(_, events)| {
-            events.try_iter().any(|event| {
-                event.map_or(true, |event| {
-                    event.need_rescan() || event.paths.iter().any(|path| path == &self.path)
-                })
-            })
-        })
+        self.watcher.is_none() || self.watch_changed.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn save(&mut self) -> Result<(), String> {
@@ -190,13 +206,14 @@ impl Document {
             return Ok(());
         }
         let content = self.content.text();
-        let staged =
-            runtime::stage_file(&self.path, content.as_bytes()).map_err(|e| e.to_string())?;
-        if !Self::read(&self.path).is_ok_and(|value| value == self.disk) {
+        if let Err(error) = crate::file_safety::change(
+            &self.path,
+            Some(self.disk.as_bytes()),
+            Some(content.as_bytes()),
+        ) {
             self.conflict = true;
-            return Err("The file changed on disk. Copy your edits before reloading.".into());
+            return Err(error.to_string());
         }
-        staged.persist(&self.path).map_err(|e| e.to_string())?;
         self.disk = content;
         self.dirty = false;
         self.conflict = false;

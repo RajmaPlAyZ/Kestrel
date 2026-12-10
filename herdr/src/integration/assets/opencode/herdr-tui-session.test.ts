@@ -595,10 +595,16 @@ test("V2 aggregates root and child blockers and ignores other roots and child co
   await flushReports();
   expect(states().at(-1)).toBe("blocked");
   expect(requests.every((r) => requestParam(r, "agent_session_id") === "a")).toBe(true);
+  const transitionStart = states().length;
   tui.emit("form.cancelled", { sessionID: "child", id: "form-child" });
   tui.emit("session.execution.succeeded", { sessionID: "a" });
   await flushReports();
-  expect(states().slice(-2)).toEqual(["working", "idle"]);
+  // Selection retries legitimately repeat idle. Cross the poll interval so
+  // this assertion verifies state transitions even on a busy Windows runner.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const transitions = states().slice(transitionStart)
+    .filter((state, index, history) => index === 0 || state !== history[index - 1]);
+  expect(transitions).toEqual(["working", "idle"]);
 });
 
 test("V2 discards queued reports after selection changes and stops on disposal", async () => {

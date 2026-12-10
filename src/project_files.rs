@@ -1,4 +1,5 @@
 //! Repository cloning and the previous-installer cleanup workflow.
+use crate::process::CommandOutput;
 
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -9,7 +10,7 @@ use url::Url;
 
 use crate::runtime::{NO_WINDOW, display_path};
 
-fn git_path() -> Option<PathBuf> {
+pub(crate) fn git_path() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .filter(|directory| directory.is_absolute())
@@ -23,7 +24,7 @@ fn git_path() -> Option<PathBuf> {
 
 pub(crate) fn clone_project(url: String, parent: String, name: String) -> Result<String, String> {
     let url = Url::parse(url.trim()).map_err(|_| "Enter a Git repository URL.")?;
-    if !matches!(url.scheme(), "https" | "http" | "ssh")
+    if !matches!(url.scheme(), "https" | "ssh")
         || url.host().is_none()
         || url.password().is_some()
         || (url.scheme() != "ssh" && !url.username().is_empty())
@@ -59,10 +60,10 @@ pub(crate) fn clone_project(url: String, parent: String, name: String) -> Result
         .current_dir(parent)
         .creation_flags(NO_WINDOW)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
         .stdin(Stdio::null())
         .args(["clone", "--", url.as_str(), &destination])
-        .output()
+        .bounded_output(crate::process::INSTALL_TIMEOUT)
         .map_err(|error| error.to_string())?;
     if output.status.success() {
         return Ok(destination);
@@ -70,8 +71,7 @@ pub(crate) fn clone_project(url: String, parent: String, name: String) -> Result
     let message = String::from_utf8_lossy(&output.stderr);
     let detail = message
         .lines()
-        .filter(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-        .last()
+        .rfind(|line| line.starts_with("fatal:") || line.starts_with("error:"))
         .unwrap_or("Git could not clone this repository.");
     Err(detail.to_owned())
 }

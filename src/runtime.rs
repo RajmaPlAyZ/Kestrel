@@ -1,4 +1,5 @@
 //! Embedded Herdr runtime: installation, configuration, and the socket helper.
+use crate::process::{CommandOutput, HELPER_TIMEOUT};
 
 use std::env;
 use std::ffi::OsString;
@@ -43,14 +44,8 @@ fn env_path(name: &str) -> io::Result<PathBuf> {
 }
 
 fn content_stamp(bytes: &[u8]) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    for chunk in bytes.chunks(1 << 16) {
-        chunk.hash(&mut hasher);
-    }
-    bytes.len().hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub(crate) fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
@@ -76,6 +71,68 @@ pub(crate) fn display_path(path: &Path) -> String {
 
 pub(crate) use crate::pty::shell;
 
+/// Run before the UI/threads start. This process exits immediately afterwards.
+pub(crate) fn smoke(bytes: &[u8]) -> Result<(), String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    // SAFETY: called by main before spawning any threads; the process exits afterwards.
+    unsafe {
+        env::set_var("USERPROFILE", directory.path());
+        env::set_var("LOCALAPPDATA", directory.path().join("Local"));
+        for (name, _) in
+            env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("HERDR_"))
+        {
+            env::remove_var(name);
+        }
+    }
+    let runtime =
+        Runtime::install(bytes, "Kestrel/Smoke", false).map_err(|error| error.to_string())?;
+    runtime.refresh_config()?;
+    let client = RuntimeClient::new(&runtime, directory.path());
+    let mut command = Command::new(&runtime.exe);
+    command
+        .arg("server")
+        .current_dir(directory.path())
+        .envs(client.env.iter().map(|(key, value)| (*key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (mut server, job) =
+        crate::process::spawn_owned(&mut command).map_err(|error| error.to_string())?;
+    let result = (|| {
+        client.wait_until_ready()?;
+        client.open_shell(None)?;
+        let workspace = client
+            .workspace()?
+            .ok_or("Smoke session has no workspace")?;
+        client.open_shell(Some(&workspace))?;
+        let state = unwrap_snapshot(client.request(&["api", "snapshot"])?);
+        let pane = state["focused_pane_id"]
+            .as_str()
+            .ok_or("Smoke session has no focused pane")?;
+        client.request(&[
+            "pane",
+            "run",
+            pane,
+            "cmd.exe /d /c \"echo runtime-ok>marker.txt\"",
+        ])?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if fs::read_to_string(directory.path().join("marker.txt"))
+                .is_ok_and(|text| text.trim() == "runtime-ok")
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Runtime shell did not execute the smoke command".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    })();
+    drop(job);
+    let _ = server.wait();
+    result
+}
+
 impl Runtime {
     pub fn install(bytes: &[u8], folder: &str, _seed: bool) -> io::Result<Self> {
         let data = env_path("LOCALAPPDATA")?.join(folder);
@@ -92,7 +149,19 @@ impl Runtime {
         let active_config = data.join("runtime.toml");
         fs::create_dir_all(&bin)?;
         fs::create_dir_all(config.parent().unwrap())?;
-        if !exe.is_file() {
+        let matches = fs::File::open(&exe)
+            .and_then(|file| {
+                use std::io::Read;
+                if file.metadata()?.len() != bytes.len() as u64 {
+                    return Ok(false);
+                }
+                let mut existing = Vec::new();
+                file.take(bytes.len() as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                Ok(existing == bytes)
+            })
+            .unwrap_or(false);
+        if !matches {
             replace_file(&exe, bytes)?;
         }
         // Best-effort sweep of superseded copies and the legacy un-stamped
@@ -339,7 +408,7 @@ mod shell_tests {
                     "-Command",
                     script,
                 ])
-                .output()
+                .bounded_output(HELPER_TIMEOUT)
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -369,16 +438,21 @@ mod install_tests {
             .share_mode(0)
             .open(&first.exe)
             .unwrap();
-        let second =
-            Runtime::install(b"runtime-v2-different", folder, false)
-                .expect("install must succeed while the previous runtime is in use");
+        let second = Runtime::install(b"runtime-v2-different", folder, false)
+            .expect("install must succeed while the previous runtime is in use");
         assert_ne!(first.exe, second.exe);
         assert!(second.exe.is_file());
-        assert!(first.exe.is_file(), "the locked copy stays until it unlocks");
+        assert!(
+            first.exe.is_file(),
+            "the locked copy stays until it unlocks"
+        );
         drop(locked);
         // Once unlocked, the next install sweeps the superseded copy.
         Runtime::install(b"runtime-v2-different", folder, false).unwrap();
         assert!(!first.exe.is_file(), "superseded copy is cleaned up");
+        fs::write(&second.exe, b"corrupted cached executable").unwrap();
+        Runtime::install(b"runtime-v2-different", folder, false).unwrap();
+        assert_eq!(fs::read(&second.exe).unwrap(), b"runtime-v2-different");
         let _ = fs::remove_dir_all(first.exe.parent().unwrap());
     }
 }
@@ -403,15 +477,20 @@ impl RuntimeClient {
     }
 
     pub(crate) fn request(&self, args: &[&str]) -> Result<Value, String> {
+        self.request_with_timeout(args, HELPER_TIMEOUT)
+    }
+
+    fn request_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
         let output = Command::new(&self.exe)
             .creation_flags(NO_WINDOW)
             .current_dir(&self.cwd)
             .envs(self.env.iter().map(|(key, value)| (*key, value)))
             .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_CLIENT_SOCKET_PATH")
             .env_remove("HERDR_ENV")
             .stdin(Stdio::null())
             .args(args)
-            .output()
+            .bounded_output(timeout)
             .map_err(|error| error.to_string())?;
         let parsed = serde_json::from_slice::<Value>(&output.stdout);
         if let Ok(value) = &parsed
@@ -439,9 +518,13 @@ impl RuntimeClient {
     }
 
     pub(crate) fn wait_until_ready(&self) -> Result<(), String> {
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
             if self
-                .request(&["status", "server", "--json"])
+                .request_with_timeout(
+                    &["status", "server", "--json"],
+                    remaining.min(Duration::from_secs(2)),
+                )
                 .is_ok_and(|state| state["running"] == true)
             {
                 return Ok(());
@@ -451,18 +534,46 @@ impl RuntimeClient {
         Err("The Runtime terminal did not become ready.".into())
     }
 
+    pub(crate) fn workspace(&self) -> Result<Option<String>, String> {
+        let snapshot = unwrap_snapshot(self.request(&["api", "snapshot"])?);
+        Ok(snapshot["focused_workspace_id"]
+            .as_str()
+            .or_else(|| snapshot["workspaces"].as_array()?.first()?["workspace_id"].as_str())
+            .map(str::to_owned))
+    }
+
     pub(crate) fn open_shell(&self, workspace: Option<&str>) -> Result<(), String> {
         self.wait_until_ready()?;
+        let discovered = if workspace.is_none() {
+            self.workspace()?
+        } else {
+            None
+        };
+        let selected = workspace.or(discovered.as_deref());
         let path = self
             .env
             .iter()
             .find(|(key, _)| *key == "PATH")
             .map(|(_, path)| path);
         let pane_path = path.map(|path| format!("PATH={}", path.to_string_lossy()));
-        let mut args = vec!["tab", "create", "--label", "Shell", "--focus"];
-        if let Some(workspace) = workspace {
+        // A server can be ready before a UI client creates its first workspace.
+        // Workspace creation includes the initial shell, so do not create a
+        // second tab or depend on TUI startup to establish API readiness.
+        let mut args = vec![
+            if selected.is_some() {
+                "tab"
+            } else {
+                "workspace"
+            },
+            "create",
+            "--label",
+            "Shell",
+            "--focus",
+        ];
+        if let Some(workspace) = selected {
             args.extend(["--workspace", workspace]);
-        } else {
+        }
+        if workspace.is_none() {
             args.extend(["--cwd", &self.cwd]);
         }
         if let Some(path) = pane_path.as_deref() {
