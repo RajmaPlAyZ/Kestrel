@@ -2,6 +2,9 @@
 name = "kestrel-native"
 version = "1.0.0"
 edition = "2024"
+authors = ["Kestrel Team"]
+license = "MIT"
+description = "Kestrel Native Preview - Terminal and AI Agent Platform"
 default-run = "kestrel-native"
 
 [dependencies]
