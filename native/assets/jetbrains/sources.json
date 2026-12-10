@@ -1,0 +1,41 @@
+{
+  "source": "https://raw.githubusercontent.com/JetBrains/intellij-community/master/platform/icons/src/expui/",
+  "icons": {
+    "folder": "nodes/folder_dark.svg",
+    "folder-src": "nodes/sourceRoot_dark.svg",
+    "folder-build": "nodes/excludeRoot_dark.svg",
+    "folder-git": "nodes/folderGithub_dark.svg",
+    "folder-vendor": "nodes/libraryFolder_dark.svg",
+    "folder-test": "nodes/testRoot_dark.svg",
+    "file": "fileTypes/anyType_dark.svg",
+    "typescript": "fileTypes/typeScript_dark.svg",
+    "javascript": "fileTypes/javaScript_dark.svg",
+    "json": "fileTypes/json_dark.svg",
+    "toml": "fileTypes/toml_dark.svg",
+    "yaml": "fileTypes/yaml_dark.svg",
+    "markdown": "fileTypes/markdown_dark.svg",
+    "binary": "fileTypes/binaryData_dark.svg",
+    "database": "fileTypes/sql_dark.svg",
+    "lock": "nodes/locked_dark.svg",
+    "home": "general/home_dark.svg",
+    "sidebar": "general/hide_dark.svg",
+    "new-file": "actions/addFile_dark.svg",
+    "new-folder": "actions/addDirectory_dark.svg",
+    "refresh": "general/refresh_dark.svg",
+    "chevron": "general/chevronRight_dark.svg",
+    "down": "general/chevronDown_dark.svg",
+    "layers": "toolwindows/services_dark.svg",
+    "send": "vcs/push_dark.svg",
+    "settings": "general/settings_dark.svg",
+    "css": "fileTypes/css.svg",
+    "html": "fileTypes/html_dark.svg",
+    "xml": "fileTypes/xml_dark.svg",
+    "image": "fileTypes/image_dark.svg",
+    "shell": "fileTypes/shell_dark.svg",
+    "gitignore": "fileTypes/gitignore.svg"
+  },
+  "additional_sources": {
+    "rust.svg": "https://github.com/intellij-rust/intellij-rust/blob/master/src/main/resources/icons/rust_dark.svg",
+    "python.svg": "https://github.com/JetBrains/intellij-community/blob/master/python/python-parser/resources/icons/com/jetbrains/python/parser/expui/python_dark.svg"
+  }
+}

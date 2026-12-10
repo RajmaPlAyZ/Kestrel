@@ -109,31 +109,64 @@ pub fn inspect(path: &Path, source: &str) -> Vec<Problem> {
 }
 
 pub fn eslint(root: &Path, path: &Path, source: &str) -> Result<Vec<Problem>, String> {
-    use std::{io::Write, os::windows::process::CommandExt, process::{Command, Stdio}};
+    use std::{
+        io::Write,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
 
-    let eslint = root.join("node_modules").join("eslint").join("bin").join("eslint.js");
+    let eslint = root
+        .join("node_modules")
+        .join("eslint")
+        .join("bin")
+        .join("eslint.js");
     if !eslint.is_file() {
         return Err("This project has no local ESLint installation. Live syntax diagnostics are available in Problems.".into());
     }
     let node = crate::agents::locate("node").ok_or("Node.js was not found on PATH.")?;
-    let mut child = Command::new(node).current_dir(root).creation_flags(crate::runtime::NO_WINDOW)
-        .arg(eslint).args(["--format", "json", "--stdin", "--stdin-filename"]).arg(path)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|error| error.to_string())?;
-    let result = child.stdin.take().ok_or("Could not open ESLint input.")?.write_all(source.as_bytes());
-    let output = child.wait_with_output().map_err(|error| error.to_string())?;
-    let findings: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).map_err(|_| {
-        let error = String::from_utf8_lossy(&output.stderr);
-        error.lines().find(|line| !line.trim().is_empty()).unwrap_or("ESLint did not return diagnostics.").to_owned()
-    })?;
+    let mut child = Command::new(node)
+        .current_dir(root)
+        .creation_flags(crate::runtime::NO_WINDOW)
+        .arg(eslint)
+        .args(["--format", "json", "--stdin", "--stdin-filename"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or("Could not open ESLint input.")?
+        .write_all(source.as_bytes());
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    let findings: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).map_err(|_| {
+            let error = String::from_utf8_lossy(&output.stderr);
+            error
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("ESLint did not return diagnostics.")
+                .to_owned()
+        })?;
     result.map_err(|error| error.to_string())?;
-    Ok(findings.into_iter().filter_map(|file| file["messages"].as_array().cloned()).flatten()
-        .filter_map(|issue| Some(Problem {
-            line: issue["line"].as_u64().unwrap_or(1).saturating_sub(1) as usize,
-            column: issue["column"].as_u64().unwrap_or(1).saturating_sub(1) as usize,
-            message: issue["message"].as_str()?.to_owned(),
-            warning: issue["severity"].as_u64() == Some(1),
-        })).take(100).collect())
+    Ok(findings
+        .into_iter()
+        .filter_map(|file| file["messages"].as_array().cloned())
+        .flatten()
+        .filter_map(|issue| {
+            Some(Problem {
+                line: issue["line"].as_u64().unwrap_or(1).saturating_sub(1) as usize,
+                column: issue["column"].as_u64().unwrap_or(1).saturating_sub(1) as usize,
+                message: issue["message"].as_str()?.to_owned(),
+                warning: issue["severity"].as_u64() == Some(1),
+            })
+        })
+        .take(100)
+        .collect())
 }
 
 #[cfg(test)]

@@ -2,9 +2,10 @@
 name = "kestrel-native"
 version = "0.4.0-alpha.1"
 edition = "2024"
+default-run = "kestrel-native"
 
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["wgpu", "image", "tokio", "highlighter", "lazy"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "image", "svg", "tokio", "highlighter", "lazy"] }
 iced_term = { path = "vendor/iced_term" }
 rfd = "0.18"
 notify = { version = "8.2", default-features = false }

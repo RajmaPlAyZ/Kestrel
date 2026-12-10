@@ -53,6 +53,7 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("codex", "Codex", "codex"),
     ("opencode", "OpenCode", "opencode"),
     ("claude", "Claude", "claude"),
+    ("gemini", "Gemini", "gemini"),
     ("antigravity-cli", "Antigravity", "antigravity-cli"),
 ];
 
@@ -161,6 +162,20 @@ fn preset(id: &str) -> Option<Launcher> {
 }
 
 impl Settings {
+    pub(crate) fn discovery(&self) -> Vec<(String, String, String)> {
+        self.launchers()
+            .into_iter()
+            .filter_map(|(id, name)| Some((id.clone(), name, self.launcher(&id)?.executable)))
+            .collect()
+    }
+
+    pub(crate) fn can_install(&self, id: &str) -> bool {
+        self.launcher(id).is_some_and(|l| {
+            l.executable.eq_ignore_ascii_case(id)
+                || l.executable.eq_ignore_ascii_case(&format!("{id}.exe"))
+        }) && matches!(id, "claude" | "codex" | "opencode" | "gemini")
+    }
+
     pub fn launchers(&self) -> Vec<(String, String)> {
         PRESETS
             .iter()
@@ -370,7 +385,7 @@ impl Settings {
         Ok(())
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, size: iced::Size) -> Element<'_, Message> {
         let page = self.page.unwrap_or(Page::Launchers);
         let title = row![
             text("Agent settings").size(20),
@@ -395,13 +410,25 @@ impl Settings {
             Page::Launchers => self.launcher_view(),
             Page::Connections => self.connection_view(),
         };
-        let mut body = column![title, tabs, scrollable(content).height(Fill)].spacing(14);
+        let mut body = column![
+            title,
+            tabs,
+            scrollable(content)
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::new().width(8).scroller_width(7),
+                    horizontal: scrollable::Scrollbar::new().width(8).scroller_width(7),
+                })
+                .style(crate::scrollbar_style)
+                .height(Fill)
+        ]
+        .spacing(14);
         if !self.notice.is_empty() {
             body = body.push(text(&self.notice).size(13).color(color(0xf19b9b)));
         }
         container(body)
-            .width(690)
-            .height(540)
+            .width(size.width)
+            .height(size.height)
+            .clip(true)
             .padding(22)
             .style(|_| surface(0x1c1d21))
             .into()
@@ -575,15 +602,22 @@ mod tests {
                 "args":["--profile","a profile with spaces"]}],
             "model":{"baseUrl":"http://localhost:11434/v1", "modelId":"fixture", "keyVariable":""},
             "servers":[{"type":"remote","name":"fixture","url":"https://example.test/mcp"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let data = serde_json::to_vec(&settings.preferences).unwrap();
         settings.preferences = serde_json::from_slice(&data).unwrap();
-        assert_eq!(settings.launchers()[0], ("codex".into(), "Workspace agent".into()));
+        assert_eq!(
+            settings.launchers()[0],
+            ("codex".into(), "Workspace agent".into())
+        );
         let request = settings.launch("codex").unwrap();
         let command = request.command(directory.path(), directory.path()).unwrap();
         assert_eq!(command.get_argv()[1], "--profile");
         assert_eq!(command.get_argv()[2], "a profile with spaces");
-        assert_eq!(settings.preferences.model.as_ref().unwrap().model_id, "fixture");
+        assert_eq!(
+            settings.preferences.model.as_ref().unwrap().model_id,
+            "fixture"
+        );
         assert_eq!(settings.preferences.servers[0].name(), "fixture");
         assert!(settings.launch("opencode").is_ok());
     }

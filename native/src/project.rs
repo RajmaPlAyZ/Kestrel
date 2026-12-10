@@ -76,13 +76,22 @@ impl Tree {
     }
 
     pub fn visible(&self, root: &Path) -> Vec<(usize, &Entry, bool)> {
-        fn append<'a>(tree: &'a Tree, path: &Path, depth: usize, visible: &mut Vec<(usize, &'a Entry, bool)>) {
-            if depth > 48 { return; }
+        fn append<'a>(
+            tree: &'a Tree,
+            path: &Path,
+            depth: usize,
+            visible: &mut Vec<(usize, &'a Entry, bool)>,
+        ) {
+            if depth > 48 {
+                return;
+            }
             if let Some(entries) = tree.expanded.get(path) {
                 for entry in entries {
                     let expanded = tree.expanded.contains_key(&entry.path);
                     visible.push((depth, entry, expanded));
-                    if expanded { append(tree, &entry.path, depth + 1, visible); }
+                    if expanded {
+                        append(tree, &entry.path, depth + 1, visible);
+                    }
                 }
             }
         }
