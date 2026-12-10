@@ -144,6 +144,8 @@ enum Message {
     DebugTarget(String),
     SendDebug,
     HotReload,
+    EditorHovered(bool),
+    EditorPan(iced::mouse::ScrollDelta),
     SidebarPage(SidebarPage),
     RevealFolder(PathBuf),
     GitStatus(u64, Result<git::Status, String>),
@@ -156,6 +158,7 @@ enum Message {
     UndoChanges(Option<PathBuf>),
     UndoChangesConfirmed(u64, Vec<changes::Change>, bool),
     WindowAction(WindowAction),
+    WindowControlsHovered(bool),
     WindowCommand(iced::window::Id, WindowAction),
     WindowResized(iced::window::Id, iced::Size),
     WindowMaximized(bool),
@@ -216,6 +219,7 @@ enum Message {
     Launch(Launch),
     Terminal(iced_term::Event),
     SelectTerminal(u64),
+    RestartTerminal(u64),
     CloseTerminal(u64),
     ManagedFinished(PathBuf, Result<(), String>),
     Notice(&'static str),
@@ -228,6 +232,9 @@ struct Session {
     terminal: Terminal,
     runtime: bool,
     agent: Option<String>,
+    ended: bool,
+    exit_code: Option<i32>,
+    launch: Launch,
 }
 
 struct App {
@@ -251,6 +258,8 @@ struct App {
     git_polling: bool,
     git_due: Instant,
     maximized: bool,
+    window_controls_hovered: bool,
+    editor_hovered: bool,
     window_size: iced::Size,
     sidebar_width: f32,
     split_fraction: f32,
@@ -262,6 +271,7 @@ struct App {
     resizing: Option<(ResizeTarget, iced::Point, iced::Size)>,
     layout: Layout,
     menu: Option<Menu>,
+    menu_origin: iced::Point,
     notice: String,
     logo: image::Handle,
     clone_form: Option<CloneForm>,
@@ -323,6 +333,8 @@ impl Default for App {
             git_polling: false,
             git_due: Instant::now(),
             maximized: false,
+            window_controls_hovered: false,
+            editor_hovered: false,
             window_size: iced::Size::new(1360., 850.),
             sidebar_width: 240.,
             split_fraction: 0.58,
@@ -334,6 +346,7 @@ impl Default for App {
             resizing: None,
             layout: Layout::Split,
             menu: None,
+            menu_origin: iced::Point::ORIGIN,
             notice: String::new(),
             logo: image::Handle::from_bytes(LOGO),
             clone_form: None,
@@ -389,6 +402,7 @@ impl App {
         let mut subscriptions: Vec<_> = self
             .terminals
             .iter()
+            .filter(|session| !session.ended)
             .map(|session| session.terminal.subscription().map(Message::Terminal))
             .collect();
         subscriptions.push(iced::time::every(Duration::from_secs(30)).map(|_| Message::ScanAgents));
@@ -400,6 +414,9 @@ impl App {
             match &event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     return Some(Message::PointerMoved(*position));
+                }
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+                    return Some(Message::EditorPan(*delta));
                 }
                 iced::Event::Window(iced::window::Event::Unfocused) => {
                     return Some(Message::EndResize);
@@ -677,7 +694,7 @@ impl App {
                 if let Some(session) = self
                     .terminals
                     .iter_mut()
-                    .find(|s| s.agent.as_ref() == Some(&agent))
+                    .find(|s| s.agent.as_ref() == Some(&agent) && !s.ended)
                 {
                     let clean = payload
                         .chars()
@@ -859,6 +876,7 @@ impl App {
             }
             Message::Menu(menu) => {
                 self.menu = (self.menu != Some(menu)).then_some(menu);
+                self.menu_origin = self.pointer;
                 if self.menu == Some(Menu::Agents) {
                     return self.update(Message::ScanAgents);
                 }
@@ -986,6 +1004,7 @@ impl App {
                     Message::Project,
                 );
             }
+            Message::WindowControlsHovered(hovered) => self.window_controls_hovered = hovered,
             Message::WindowAction(action) => {
                 return iced::window::latest()
                     .and_then(move |id| Task::done(Message::WindowCommand(id, action)));
@@ -1318,6 +1337,21 @@ impl App {
                     }
                 }
             }
+            Message::EditorHovered(hovered) => self.editor_hovered = hovered,
+            Message::EditorPan(delta) => {
+                if self.editor_hovered && self.menu.is_none() && self.settings.page.is_none() {
+                    let x = match delta {
+                        iced::mouse::ScrollDelta::Pixels { x, .. } => -x,
+                        iced::mouse::ScrollDelta::Lines { x, .. } => -x * 32.,
+                    };
+                    if x != 0. {
+                        return iced::widget::operation::scroll_by(
+                            "kestrel-code-scroll",
+                            scrollable::AbsoluteOffset { x, y: 0. },
+                        );
+                    }
+                }
+            }
             Message::Edit(action, visible) => {
                 if let Some(file) = self.active_file_mut() {
                     file.edit(action, visible);
@@ -1559,6 +1593,18 @@ impl App {
                     self.notice = result.err().unwrap_or_default();
                 }
             }
+            Message::RestartTerminal(id) => {
+                if let Some(session) = self.terminals.iter().find(|session| session.id == id) {
+                    let launch = session.launch.clone();
+                    match self.launch(launch) {
+                        Ok(new_id) => {
+                            self.terminals.retain(|session| session.id != id);
+                            return self.update(Message::SelectTerminal(new_id));
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+            }
             Message::SelectTerminal(id) => {
                 if let Some(session) = self.terminals.iter().find(|session| session.id == id) {
                     self.active = Some(id);
@@ -1581,8 +1627,9 @@ impl App {
                         .handle(iced_term::Command::ProxyToBackend(command))
                     {
                         iced_term::actions::Action::Shutdown => {
-                            return self.update(Message::CloseTerminal(id));
+                            session.ended = true;
                         }
+                        iced_term::actions::Action::Exited(code) => session.exit_code = Some(code),
                         iced_term::actions::Action::OpenLink(link) => {
                             return self.open_terminal_link(&link);
                         }
@@ -1596,6 +1643,7 @@ impl App {
     }
 
     fn launch(&mut self, launch: Launch) -> Result<u64, String> {
+        let launch_request = launch.clone();
         let is_runtime = matches!(launch, Launch::Runtime);
         let agent = match &launch {
             Launch::Agent(id) | Launch::DebugAgent(id, _) => Some(id.clone()),
@@ -1606,7 +1654,11 @@ impl App {
             _ => None,
         };
         if is_runtime {
-            if let Some(session) = self.terminals.iter().find(|session| session.runtime) {
+            if let Some(session) = self
+                .terminals
+                .iter()
+                .find(|session| session.runtime && !session.ended)
+            {
                 return Ok(session.id);
             }
         }
@@ -1662,10 +1714,26 @@ impl App {
         let terminal = Terminal::new(id, settings).map_err(|error| format!("{name}: {error}"))?;
         self.terminals.push(Session {
             id,
-            title: name,
+            title: if let Some(agent_id) = &agent {
+                let count = self
+                    .terminals
+                    .iter()
+                    .filter(|session| session.agent.as_ref() == Some(agent_id))
+                    .count();
+                if count == 0 {
+                    name
+                } else {
+                    format!("{name} · {}", id)
+                }
+            } else {
+                name
+            },
             terminal,
             runtime: is_runtime,
             agent,
+            ended: false,
+            exit_code: None,
+            launch: launch_request,
         });
         self.notice.clear();
         Ok(id)
@@ -1819,13 +1887,29 @@ impl App {
                 row![
                     menus,
                     space::horizontal(),
-                    row![
-                        window_control(WindowAction::Minimize),
-                        window_control(WindowAction::Maximize),
-                        window_control(WindowAction::Close),
-                    ]
-                    .spacing(2)
-                    .align_y(iced::Center),
+                    mouse_area(
+                        row![
+                            window_control(
+                                WindowAction::Minimize,
+                                self.maximized,
+                                self.window_controls_hovered
+                            ),
+                            window_control(
+                                WindowAction::Maximize,
+                                self.maximized,
+                                self.window_controls_hovered
+                            ),
+                            window_control(
+                                WindowAction::Close,
+                                self.maximized,
+                                self.window_controls_hovered
+                            ),
+                        ]
+                        .spacing(2)
+                        .align_y(iced::Center),
+                    )
+                    .on_enter(Message::WindowControlsHovered(true))
+                    .on_exit(Message::WindowControlsHovered(false)),
                 ]
                 .align_y(iced::Center),
             )
@@ -1940,21 +2024,18 @@ impl App {
                 Menu::View => (125., 34. + inset),
                 Menu::Help => (171., 34. + inset),
                 Menu::Launch => (
-                    if self.sidebar {
-                        self.sidebar_width + 54.
-                    } else {
-                        54.
-                    },
-                    114. + inset,
+                    (self.menu_origin.x - 254.).clamp(8., (self.window_size.width - 280.).max(8.)),
+                    (self.menu_origin.y + 18.).clamp(
+                        34. + inset,
+                        (self.window_size.height - 372.).max(34. + inset),
+                    ),
                 ),
                 Menu::Agents => (
-                    (if self.sidebar {
-                        self.sidebar_width + 150.
-                    } else {
-                        150.
-                    })
-                    .min((self.window_size.width - 432.).max(8.)),
-                    74. + inset,
+                    (self.menu_origin.x - 408.).clamp(8., (self.window_size.width - 428.).max(8.)),
+                    (self.menu_origin.y + 18.).clamp(
+                        34. + inset,
+                        (self.window_size.height - 428.).max(34. + inset),
+                    ),
                 ),
                 Menu::Explorer => (28., self.context_y),
             };
@@ -2607,7 +2688,7 @@ impl App {
 
     fn agent_menu_view(&self) -> Element<'_, Message> {
         let header = row![
-            text("Installed agents").size(14),
+            text("Add agent session").size(14),
             space::horizontal(),
             sidebar_button("refresh", "Rescan CLI installations", Message::ScanAgents)
         ]
@@ -2650,7 +2731,7 @@ impl App {
             .width(Fill);
             rows = rows.push(
                 button(
-                    row![icon("terminal", 16), detail]
+                    row![icons::agent(&agent.id, &agent.name, 20), detail]
                         .spacing(8)
                         .align_y(iced::Center),
                 )
@@ -2663,7 +2744,20 @@ impl App {
         container(
             column![
                 header,
-                scrollable(rows).height(Fill).style(scrollbar_style),
+                text("Each selection opens a new tab. Existing sessions keep running.")
+                    .size(12)
+                    .width(Fill)
+                    .color(color(0x999fb0)),
+                scrollable(rows)
+                    .height(Fill)
+                    .width(Fill)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(8)
+                            .scroller_width(6)
+                            .spacing(6),
+                    ))
+                    .style(scrollbar_style),
                 quiet(
                     "Agent settings",
                     Message::Settings(settings::Action::Page(settings::Page::Launchers))
@@ -2870,11 +2964,19 @@ impl App {
     }
 
     fn terminal_view(&self) -> Element<'_, Message> {
+        let terminal = self
+            .terminals
+            .iter()
+            .find(|session| Some(session.id) == self.active);
         let mut tabs = row![].align_y(iced::Center).spacing(4);
         for session in &self.terminals {
             let mut tab = icon_label(
                 "terminal",
-                &session.title,
+                &format!(
+                    "{}{}",
+                    session.title,
+                    if session.ended { " · stopped" } else { "" }
+                ),
                 Message::SelectTerminal(session.id),
             );
             if self.active == Some(session.id) {
@@ -2889,17 +2991,26 @@ impl App {
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(7).scroller_width(6)
                 )),
-            icon_button("plus", "New terminal", Message::Menu(Menu::Launch)),
-            text(if self.active.is_some() {
-                "Connected"
-            } else {
-                "Offline"
+            icon_button(
+                "terminal",
+                "New shell or Runtime",
+                Message::Menu(Menu::Launch)
+            ),
+            icon_button("plus", "Add agent session", Message::Menu(Menu::Agents)),
+            text(match terminal {
+                Some(session) if session.ended => "Stopped",
+                Some(_) => "Connected",
+                None => "Offline",
             })
             .size(12)
-            .color(color(0x63d6af)),
+            .color(color(if terminal.is_some_and(|session| !session.ended) {
+                0x63d6af
+            } else {
+                0x999fb0
+            })),
         ]
         .align_y(iced::Center);
-        let pane = column![
+        let mut pane = column![
             container(toolbar)
                 .height(40)
                 .padding([4, 8])
@@ -2907,11 +3018,32 @@ impl App {
                 .style(|_| surface(0x1c1d21))
         ]
         .height(Fill);
-        let terminal = self
-            .terminals
-            .iter()
-            .find(|session| Some(session.id) == self.active);
         if let Some(session) = terminal {
+            if session.ended {
+                let message = match session.exit_code {
+                    Some(0) => "Session finished. Terminal output is preserved.".to_owned(),
+                    Some(code) => format!(
+                        "Process exited with code {code}. See terminal output for the error."
+                    ),
+                    None => {
+                        "Session stopped unexpectedly. See terminal output for details.".to_owned()
+                    }
+                };
+                pane = pane.push(
+                    container(
+                        row![
+                            text(message).size(12).width(Fill),
+                            quiet("Restart", Message::RestartTerminal(session.id)),
+                            quiet("Close", Message::CloseTerminal(session.id)),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Fill)
+                    .style(|_| surface(0x30272b)),
+                );
+            }
             let view: Element<'_, iced_term::Event> = TerminalView::show(&session.terminal).into();
             let (history, offset) = session.terminal.scrollback();
             let history = history.min(i32::MAX as usize) as i32;
@@ -2944,8 +3076,23 @@ impl App {
             )
             .into()
         } else {
-            pane.push(container(quiet("New terminal", Message::Menu(Menu::Launch))).center(Fill))
-                .into()
+            pane.push(
+                container(
+                    column![
+                        text("No sessions open").size(14),
+                        row![
+                            icon_label("plus", "Add agent", Message::Menu(Menu::Agents)),
+                            quiet("New terminal", Message::Menu(Menu::Launch)),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Center),
+                    ]
+                    .spacing(12)
+                    .align_x(iced::Center),
+                )
+                .center(Fill),
+            )
+            .into()
         }
     }
 
@@ -3107,6 +3254,20 @@ impl App {
         )
         .spacing(2)
         .width(250);
+        let items: Element<'_, Message> = if menu == Menu::Launch {
+            scrollable(items)
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(8)
+                        .scroller_width(6)
+                        .spacing(6),
+                ))
+                .style(scrollbar_style)
+                .height(350)
+                .into()
+        } else {
+            items.into()
+        };
         container(items)
             .padding(6)
             .style(|_| {
@@ -3255,7 +3416,7 @@ fn icon_label<'a>(glyph: &str, label: &str, action: Message) -> button::Button<'
 
 fn icon_button<'a>(glyph: &str, label: &'static str, action: Message) -> Element<'a, Message> {
     iced::widget::tooltip(
-        button(icon(glyph, 17))
+        button(icons::toolbar(glyph, 16))
             .padding(5)
             .style(|_, status| control_style(status, false))
             .on_press(action),
@@ -3276,7 +3437,11 @@ pub(crate) fn tooltip_style(_: &Theme) -> container::Style {
         .border(iced::border::rounded(6).color(color(0x454956)).width(1))
 }
 
-fn window_control(action: WindowAction) -> Element<'static, Message> {
+fn window_control(
+    action: WindowAction,
+    maximized: bool,
+    hovered: bool,
+) -> Element<'static, Message> {
     let fill = match action {
         WindowAction::Close => 0xff5f57,
         WindowAction::Minimize => 0xffbd2e,
@@ -3291,20 +3456,38 @@ fn window_control(action: WindowAction) -> Element<'static, Message> {
     ))
     .width(12)
     .height(12);
+    let symbol = match action {
+        WindowAction::Close => "<path d='M9.5 9.5l5 5m0-5l-5 5'/>",
+        WindowAction::Minimize => "<path d='M9 12h6'/>",
+        WindowAction::Maximize if maximized => {
+            "<path d='M9 9l2.5 2.5m-2.5 0h2.5V9M15 15l-2.5-2.5m2.5 0h-2.5V15'/>"
+        }
+        WindowAction::Maximize => {
+            "<path d='M9 11.5V9h2.5M9 9l2.5 2.5M15 12.5V15h-2.5M15 15l-2.5-2.5'/>"
+        }
+        _ => "",
+    };
+    // Omit the paths entirely when idle: SVG color filtering does not hide them
+    // reliably with an alpha-zero color on every renderer.
+    let symbol = if hovered { symbol } else { "" };
+    let symbol = iced::widget::svg(iced::widget::svg::Handle::from_memory(
+        format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><g fill='none' stroke='#352a20' stroke-width='1' stroke-linecap='square' stroke-linejoin='miter'>{symbol}</g></svg>"
+        )
+        .into_bytes(),
+    ))
+    .width(24)
+    .height(24);
     iced::widget::tooltip(
-        button(container(dot).center(24))
+        button(stack![container(dot).center(24), symbol])
             .padding(0)
             .width(24)
             .height(24)
             .on_press(Message::WindowAction(action))
-            .style(move |_, status| {
-                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: hovered.then(|| color(0x303239).into()),
-                    border: iced::border::rounded(6),
-                    text_color: color(0xd8dbe5),
-                    ..Default::default()
-                }
+            .style(|_, _| button::Style {
+                background: None,
+                text_color: color(0xd8dbe5),
+                ..Default::default()
             }),
         text(match action {
             WindowAction::Close => "Close",
@@ -3454,6 +3637,53 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn failed_agent_keeps_its_tab_and_does_not_close_other_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        for id in [41, 42] {
+            let mut settings = iced_term::settings::Settings::default();
+            settings.backend = BackendSettings {
+                program: std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32/cmd.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec!["/D".into(), "/Q".into(), "/C".into(), "exit /b 17".into()],
+                env: HashMap::new(),
+                working_directory: Some(directory.path().to_owned()),
+            };
+            app.terminals.push(Session {
+                id,
+                title: format!("Agent {id}"),
+                terminal: Terminal::new(id, settings).unwrap(),
+                runtime: false,
+                agent: Some("test-agent".into()),
+                ended: false,
+                exit_code: None,
+                launch: Launch::Shell,
+            });
+        }
+        app.active = Some(41);
+        for event in [
+            iced_term::AlacrittyEvent::ChildExit(17),
+            iced_term::AlacrittyEvent::Exit,
+        ] {
+            drop(app.update(Message::Terminal(iced_term::Event::BackendCall(
+                41,
+                iced_term::BackendCommand::ProcessAlacrittyEvent(event),
+            ))));
+        }
+        assert_eq!(app.terminals.len(), 2);
+        assert_eq!(app.active, Some(41));
+        assert!(app.terminals[0].ended);
+        assert_eq!(app.terminals[0].exit_code, Some(17));
+        assert_eq!(app.terminals[0].terminal.id, 41);
+        assert!(!app.terminals[1].ended);
+        drop(app.update(Message::CloseTerminal(41)));
+        assert_eq!(app.active, Some(42));
+        assert_eq!(app.terminals.len(), 1);
+    }
 
     #[test]
     fn resize_handles_keep_panes_visible_and_stop_after_release() {
