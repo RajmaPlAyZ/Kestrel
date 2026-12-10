@@ -1,6 +1,6 @@
 [package]
 name = "kestrel"
-version = "0.3.0"
+version = "0.4.0"
 description = "Kestrel desktop workbench"
 edition = "2021"
 
@@ -16,3 +16,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 toml_edit = "0.22"
+notify = { version = "8.2", default-features = false }

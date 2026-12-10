@@ -1,17 +1,35 @@
 use std::fs;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::State;
 
-use crate::{replace_file, Runtime};
+use crate::{orchestrator::Orchestrator, stage_file, Runtime};
 
 #[derive(Default)]
 pub struct Workspace(Mutex<Option<PathBuf>>);
 
 impl Workspace {
+    pub fn active_root(&self) -> Result<PathBuf, String> {
+        self.0
+            .lock()
+            .map_err(error)?
+            .clone()
+            .ok_or_else(|| "Open a workspace first.".into())
+    }
+
+    pub fn root_for(&self, path: &Path) -> Result<PathBuf, String> {
+        let requested = fs::canonicalize(path).map_err(error)?;
+        let root = self.active_root()?;
+        if requested == root {
+            Ok(root)
+        } else {
+            Err("The workspace has changed.".into())
+        }
+    }
+
     pub fn resolve(&self, path: &Path) -> Result<PathBuf, String> {
         let path = fs::canonicalize(path).map_err(error)?;
         let root = self.0.lock().map_err(error)?;
@@ -53,12 +71,17 @@ pub struct Entry {
 }
 
 #[tauri::command]
-pub fn open_workspace(root: String, workspace: State<'_, Workspace>) -> Result<String, String> {
+pub fn open_workspace(
+    root: String,
+    workspace: State<'_, Workspace>,
+    engine: State<'_, Orchestrator>,
+) -> Result<String, String> {
     let root = fs::canonicalize(root).map_err(error)?;
     if !root.is_dir() {
         return Err("Choose a folder.".into());
     }
     let mut active = workspace.0.lock().map_err(error)?;
+    engine.retain_workspace(&root)?;
     let display = display_path(&root);
     *active = Some(root);
     Ok(display)
@@ -111,7 +134,10 @@ pub fn read_file(
     workspace: State<'_, Workspace>,
     runtime: State<'_, Runtime>,
 ) -> Result<String, String> {
-    let path = editable_path(&path, &workspace, &runtime)?;
+    read_text(&editable_path(&path, &workspace, &runtime)?)
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(&path).map_err(error)?;
     if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
         return Err("The editor opens text files up to 10 MB.".into());
@@ -119,20 +145,126 @@ pub fn read_file(
     fs::read_to_string(path).map_err(error)
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum FileSnapshot {
+    Text { content: String },
+    Missing,
+}
+
+fn snapshot(path: &str, workspace: &Workspace, runtime: &Runtime) -> Result<FileSnapshot, String> {
+    let requested = Path::new(path);
+    match editable_path(path, workspace, runtime) {
+        Ok(path) => read_text(&path).map(|content| FileSnapshot::Text { content }),
+        Err(error) => {
+            let root = workspace.active_root()?;
+            let display_root = display_path(&root);
+            let within_workspace =
+                requested.starts_with(&root) || requested.starts_with(&display_root);
+            if within_workspace
+                && !requested
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                && fs::symlink_metadata(requested)
+                    .is_err_and(|problem| problem.kind() == std::io::ErrorKind::NotFound)
+            {
+                Ok(FileSnapshot::Missing)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn file_snapshot(
+    path: String,
+    workspace: State<'_, Workspace>,
+    runtime: State<'_, Runtime>,
+) -> Result<FileSnapshot, String> {
+    snapshot(&path, &workspace, &runtime)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SaveResult {
+    Saved,
+    Conflict { disk: FileSnapshot },
+}
+
 #[tauri::command]
 pub fn write_file(
     path: String,
     content: String,
+    expected: String,
     workspace: State<'_, Workspace>,
     runtime: State<'_, Runtime>,
-) -> Result<(), String> {
-    let path = editable_path(&path, &workspace, &runtime)?;
-    replace_file(&path, content.as_bytes()).map_err(error)?;
-    if path == runtime.config {
+) -> Result<SaveResult, String> {
+    save_with_baseline(&path, &content, &expected, &workspace, &runtime)
+}
+
+fn save_with_baseline(
+    path: &str,
+    content: &str,
+    expected: &str,
+    workspace: &Workspace,
+    runtime: &Runtime,
+) -> Result<SaveResult, String> {
+    match snapshot(path, workspace, runtime)? {
+        FileSnapshot::Text { content } if content == expected => {}
+        disk => return Ok(SaveResult::Conflict { disk }),
+    }
+    let destination = editable_path(path, workspace, runtime)?;
+    let staged = stage_file(&destination, content.as_bytes()).map_err(error)?;
+    match snapshot(path, workspace, runtime)? {
+        FileSnapshot::Text { content } if content == expected => {}
+        disk => return Ok(SaveResult::Conflict { disk }),
+    }
+    staged.persist(&destination).map_err(error)?;
+    if destination == runtime.config {
         // The next Agents session reads the new effective configuration.
         runtime.refresh_config()?;
     }
-    Ok(())
+    Ok(SaveResult::Saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_editor_save_preserves_external_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let workspace = Workspace(Mutex::new(Some(root.clone())));
+        let runtime = Runtime {
+            exe: root.join("runtime.exe"),
+            config: root.join("config.toml"),
+            active_config: root.join("active.toml"),
+            data: root.clone(),
+        };
+        let path = root.join("sample.txt");
+        let name = display_path(&path);
+        fs::write(&path, "agent edit").unwrap();
+
+        let result =
+            save_with_baseline(&name, "editor edit", "original", &workspace, &runtime).unwrap();
+        assert!(
+            matches!(result, SaveResult::Conflict { disk: FileSnapshot::Text { content } } if content == "agent edit")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "agent edit");
+
+        fs::remove_file(&path).unwrap();
+        let removed =
+            save_with_baseline(&name, "editor edit", "agent edit", &workspace, &runtime).unwrap();
+        assert!(matches!(
+            removed,
+            SaveResult::Conflict {
+                disk: FileSnapshot::Missing
+            }
+        ));
+        assert!(!path.exists());
+    }
 }
 
 #[tauri::command]

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agents;
+mod orchestrator;
 mod project_actions;
 mod pty;
 mod workspace;
+mod workspace_watch;
 
 use std::fs;
 use std::io::{self, Write};
@@ -24,12 +26,16 @@ struct Runtime {
     data: PathBuf,
 }
 
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
-    staged.persist(path)?;
+    Ok(staged)
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage_file(path, bytes)?.persist(path)?;
     Ok(())
 }
 
@@ -111,7 +117,9 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(pty::Sessions::default())
+        .manage(orchestrator::Orchestrator::default())
         .manage(workspace::Workspace::default())
+        .manage(workspace_watch::WorkspaceWatch::default())
         .setup(|app| {
             app.manage(Runtime::install()?);
             Ok(())
@@ -125,11 +133,19 @@ fn main() {
             pty::close_pty_session,
             pty::write_pty_session,
             pty::resize_pty_session,
-            pty::run_agent_tab,
-            pty::send_selection_to_agent,
+            orchestrator::create_agent_session,
+            orchestrator::remove_agent_session,
+            orchestrator::open_runtime_shell,
+            orchestrator::open_runtime_agent,
+            orchestrator::split_runtime_pane,
+            orchestrator::runtime_inventory,
+            orchestrator::focus_runtime_tab,
+            orchestrator::send_selection_to_agent,
+            workspace_watch::watch_workspace_changes,
             workspace::list_dir_tree,
             workspace::open_workspace,
             workspace::read_file,
+            workspace::file_snapshot,
             workspace::write_file,
             workspace::create_file,
             workspace::create_dir,

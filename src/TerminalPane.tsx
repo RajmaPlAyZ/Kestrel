@@ -5,7 +5,6 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { WebglAddon } from '@xterm/addon-webgl'
-import type { Launch } from './AgentSettings'
 
 export type TerminalKind = 'agents' | 'cli' | 'agent'
 export type TerminalStatus = 'idle' | 'starting' | 'ready' | 'stopped' | 'error'
@@ -13,7 +12,7 @@ export type TerminalStatus = 'idle' | 'starting' | 'ready' | 'stopped' | 'error'
 type Props = {
   kind: TerminalKind
   sessionId?: string
-  launch?: Launch
+  name?: string
   cwd: string | null
   visible: boolean
   onStatus: (sessionId: string, status: TerminalStatus) => void
@@ -41,7 +40,7 @@ function parseFileLink(value: string) {
   return { path, line: Number(match[3]), column: match[4] ? Number(match[4]) : undefined }
 }
 
-export function TerminalPane({ kind, sessionId = kind, launch, cwd, visible, onStatus, onFile }: Props) {
+export function TerminalPane({ kind, sessionId = kind, name, cwd, visible, onStatus, onFile }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const terminal = useRef<Terminal>(null)
   const fit = useRef<FitAddon>(null)
@@ -177,7 +176,7 @@ export function TerminalPane({ kind, sessionId = kind, launch, cwd, visible, onS
       unlisten.push(exit)
       if (canceled) return exit()
       const generation = await invoke<number>('spawn_pty_session', {
-        sessionId, kind, launch, cwd, cols: xterm.cols, rows: xterm.rows,
+        sessionId, kind, cwd, cols: xterm.cols, rows: xterm.rows,
       })
       if (canceled) return
       for (const payload of current.queue) {
@@ -205,7 +204,7 @@ export function TerminalPane({ kind, sessionId = kind, launch, cwd, visible, onS
       unlisten.forEach(dispose => dispose())
       serial.current = serial.current.then(() => invoke<void>('close_pty_session', { sessionId })).catch(() => undefined)
     }
-  }, [cwd, kind, launch, onStatus, retry, sessionId])
+  }, [cwd, kind, onStatus, retry, sessionId])
 
   useEffect(() => {
     if (!visible) return
@@ -216,7 +215,7 @@ export function TerminalPane({ kind, sessionId = kind, launch, cwd, visible, onS
   }, [visible])
 
   return <div className="terminal-body">
-    <div ref={host} className="terminal-host" aria-label={launch ? launch.name + ' terminal' : kind === 'cli' ? 'PowerShell terminal' : 'Agents terminal'} />
+    <div ref={host} className="terminal-host" aria-label={name ? name + ' terminal' : kind === 'cli' ? 'PowerShell terminal' : 'Agents terminal'} />
     {problem && <div className="terminal-problem" role="status">
       <span>{problem}</span><button className="button" onClick={() => setRetry(retry + 1)}>Restart terminal</button>
     </div>}

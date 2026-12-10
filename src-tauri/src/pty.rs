@@ -1,20 +1,16 @@
-use std::collections::{hash_map::DefaultHasher, HashMap};
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::{
-    agents::Launch,
+    orchestrator::{runtime_terminal, Orchestrator},
     workspace::{display_path, Workspace},
     Runtime,
 };
@@ -22,6 +18,7 @@ use crate::{
 pub(crate) const NO_WINDOW: u32 = 0x08000000;
 
 struct Session {
+    root: PathBuf,
     generation: u64,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -46,6 +43,33 @@ impl Sessions {
             entries.clear();
         }
     }
+
+    pub fn is_open(&self, session_id: &str, root: &Path) -> Result<bool, String> {
+        Ok(self
+            .entries
+            .lock()
+            .map_err(error)?
+            .get(session_id)
+            .is_some_and(|session| session.root == root))
+    }
+
+    pub fn close(&self, session_id: &str) -> Result<(), String> {
+        let session = self.entries.lock().map_err(error)?.remove(session_id);
+        drop(session);
+        Ok(())
+    }
+
+    pub fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
+        let mut entries = self.entries.lock().map_err(error)?;
+        let session = entries
+            .get_mut(session_id)
+            .ok_or("The terminal is closed.")?;
+        session
+            .writer
+            .write_all(data.as_bytes())
+            .and_then(|_| session.writer.flush())
+            .map_err(error)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -65,31 +89,6 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_width: 0,
         pixel_height: 0,
     }
-}
-
-fn workspace_session(cwd: &Path) -> String {
-    let mut hash = DefaultHasher::new();
-    cwd.hash(&mut hash);
-    format!("kestrel-{:016x}", hash.finish())
-}
-
-fn runtime_env(runtime: &Runtime, cwd: &Path) -> [(&'static str, std::ffi::OsString); 5] {
-    [
-        ("HERDR_SESSION", workspace_session(cwd).into()),
-        (
-            "HERDR_CONFIG_PATH",
-            runtime.active_config.as_os_str().to_owned(),
-        ),
-        (
-            "XDG_CONFIG_HOME",
-            runtime.data.join("runtime-state").into_os_string(),
-        ),
-        (
-            "XDG_STATE_HOME",
-            runtime.data.join("runtime-state").into_os_string(),
-        ),
-        ("TERM", "xterm-256color".into()),
-    ]
 }
 
 pub(crate) fn shell() -> PathBuf {
@@ -112,39 +111,38 @@ pub async fn spawn_pty_session(
     sessions: State<'_, Sessions>,
     runtime: State<'_, Runtime>,
     workspace: State<'_, Workspace>,
+    engine: State<'_, Orchestrator>,
     session_id: String,
     kind: String,
     cwd: String,
     cols: u16,
     rows: u16,
-    launch: Option<Launch>,
 ) -> Result<u64, String> {
-    let direct_agent = kind == "agent"
-        && session_id.strip_prefix("agent-").is_some_and(|id| {
-            !id.is_empty()
-                && id.len() <= 64
-                && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
-        });
+    let direct_agent = kind == "agent";
     if !direct_agent && (session_id != kind || !matches!(kind.as_str(), "agents" | "cli")) {
         return Err("Unknown terminal session.".into());
     }
-    let cwd = workspace.resolve(Path::new(&cwd))?;
+    let cwd = workspace.root_for(Path::new(&cwd))?;
     let direct_command = if direct_agent {
-        let launch = launch.ok_or("Missing agent launch settings.")?;
+        let launch = engine.launch_for(&session_id, &cwd)?;
         let directory = PathBuf::from(display_path(&cwd));
         let app_data = runtime.data.clone();
         let command =
             tauri::async_runtime::spawn_blocking(move || launch.command(&directory, &app_data))
                 .await
                 .map_err(error)??;
-        workspace.resolve(&cwd)?;
+        workspace.root_for(&cwd)?;
+        engine.launch_for(&session_id, &cwd)?;
         Some(command)
     } else {
         None
     };
     let mut entries = sessions.entries.lock().map_err(error)?;
     if let Some(existing) = entries.get(&session_id) {
-        return Ok(existing.generation);
+        if existing.root == cwd {
+            return Ok(existing.generation);
+        }
+        return Err("The previous workspace terminal is still closing.".into());
     }
     let pair = native_pty_system()
         .openpty(size(cols, rows))
@@ -152,15 +150,7 @@ pub async fn spawn_pty_session(
     let mut command = if let Some(command) = direct_command {
         command
     } else if kind == "agents" {
-        runtime.refresh_config()?;
-        let mut command = CommandBuilder::new(&runtime.exe);
-        for (key, value) in runtime_env(&runtime, &cwd) {
-            command.env(key, value);
-        }
-        // The runtime must attach to the workspace's own named server.
-        command.env_remove("HERDR_SOCKET_PATH");
-        command.env_remove("HERDR_ENV");
-        command
+        runtime_terminal(&runtime, &cwd)?
     } else {
         let mut command = CommandBuilder::new(shell());
         command.arg("-NoLogo");
@@ -176,6 +166,7 @@ pub async fn spawn_pty_session(
     entries.insert(
         session_id.clone(),
         Session {
+            root: cwd,
             generation,
             master: pair.master,
             writer,
@@ -217,8 +208,7 @@ pub async fn spawn_pty_session(
 
 #[tauri::command]
 pub fn close_pty_session(session_id: String, sessions: State<'_, Sessions>) -> Result<(), String> {
-    sessions.entries.lock().map_err(error)?.remove(&session_id);
-    Ok(())
+    sessions.close(&session_id)
 }
 
 #[tauri::command]
@@ -227,15 +217,7 @@ pub fn write_pty_session(
     data: String,
     sessions: State<'_, Sessions>,
 ) -> Result<(), String> {
-    let mut entries = sessions.entries.lock().map_err(error)?;
-    let session = entries
-        .get_mut(&session_id)
-        .ok_or("The terminal is closed.")?;
-    session
-        .writer
-        .write_all(data.as_bytes())
-        .and_then(|_| session.writer.flush())
-        .map_err(error)
+    sessions.write(&session_id, &data)
 }
 
 #[tauri::command]
@@ -248,104 +230,4 @@ pub fn resize_pty_session(
     let entries = sessions.entries.lock().map_err(error)?;
     let session = entries.get(&session_id).ok_or("The terminal is closed.")?;
     session.master.resize(size(cols, rows)).map_err(error)
-}
-
-#[tauri::command]
-pub async fn run_agent_tab(
-    target: String,
-    cwd: String,
-    sessions: State<'_, Sessions>,
-    workspace: State<'_, Workspace>,
-    runtime: State<'_, Runtime>,
-) -> Result<(), String> {
-    if !matches!(
-        target.as_str(),
-        "shell" | "claude" | "opencode" | "codex" | "antigravity-cli"
-    ) {
-        return Err("Unknown agent.".into());
-    }
-    if !sessions
-        .entries
-        .lock()
-        .map_err(error)?
-        .contains_key("agents")
-    {
-        return Err("Start the Agents terminal first.".into());
-    }
-    let cwd = workspace.resolve(Path::new(&cwd))?;
-    let exe = runtime.exe.clone();
-    let environment = runtime_env(&runtime, &cwd);
-    let cwd = display_path(&cwd);
-    tauri::async_runtime::spawn_blocking(move || {
-        // The client starts a background server. Wait for the local socket to become ready.
-        for attempt in 0..40 {
-            let mut command = Command::new(&exe);
-            command
-                .creation_flags(NO_WINDOW)
-                .current_dir(&cwd)
-                .envs(environment.clone())
-                .env_remove("HERDR_SOCKET_PATH")
-                .env_remove("HERDR_ENV")
-                .stdin(Stdio::null());
-            let ready = command
-                .args(["status", "server", "--json"])
-                .output()
-                .map_err(error)?;
-            let running = serde_json::from_slice::<serde_json::Value>(&ready.stdout)
-                .is_ok_and(|state| state["running"].as_bool() == Some(true));
-            if ready.status.success() && running {
-                let output = Command::new(&exe)
-                    .creation_flags(NO_WINDOW)
-                    .current_dir(&cwd)
-                    .envs(environment)
-                    .env_remove("HERDR_SOCKET_PATH")
-                    .env_remove("HERDR_ENV")
-                    .args(["tab", "run", &target, "--cwd"])
-                    .arg(&cwd)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(error)?;
-                return if output.status.success() {
-                    Ok(())
-                } else {
-                    let details = String::from_utf8_lossy(&output.stderr);
-                    Err(format!(
-                        "Could not launch {target}. {}",
-                        details.trim().replace("herdr", "Kestrel runtime")
-                    ))
-                };
-            }
-            if attempt < 39 {
-                thread::sleep(Duration::from_millis(125));
-            }
-        }
-        Err("The Agents terminal did not become ready.".into())
-    })
-    .await
-    .map_err(error)?
-}
-
-#[tauri::command]
-pub fn send_selection_to_agent(
-    session_id: Option<String>,
-    file_path: String,
-    start_line: u32,
-    end_line: u32,
-    text: String,
-    sessions: State<'_, Sessions>,
-) -> Result<(), String> {
-    if start_line == 0 || end_line < start_line || text.trim().is_empty() {
-        return Err("Select some code in the editor first.".into());
-    }
-    let payload = format!("{file_path}:{start_line}-{end_line}\n{text}");
-    // Strip controls that could terminate the paste or be interpreted as keystrokes.
-    let paste: String = payload
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
-    write_pty_session(
-        session_id.unwrap_or_else(|| "agents".into()),
-        format!("\x1b[200~{paste}\x1b[201~"),
-        sessions,
-    )
 }

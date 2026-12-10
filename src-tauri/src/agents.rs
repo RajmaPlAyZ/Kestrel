@@ -50,7 +50,7 @@ fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn locate(executable: &str) -> Option<PathBuf> {
+pub(crate) fn locate(executable: &str) -> Option<PathBuf> {
     let path = Path::new(executable);
     if path.is_absolute() {
         return path.is_file().then(|| path.to_owned());
@@ -248,7 +248,38 @@ impl OpenCode {
     }
 }
 
+pub(crate) fn open_code_major(path: &Path, cwd: &Path) -> Result<u32, String> {
+    let (program, version_args) = program_and_args(path, &["--version".into()]);
+    let output = Command::new(program)
+        .args(version_args)
+        .current_dir(cwd)
+        .creation_flags(super::pty::NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("Could not check OpenCode: {error}"))?;
+    if !output.status.success() {
+        return Err(
+            "OpenCode did not report a version. Check its executable in Agent settings.".into(),
+        );
+    }
+    let version = String::from_utf8_lossy(&output.stdout);
+    version
+        .split_whitespace()
+        .find_map(|word| {
+            word.trim_start_matches('v')
+                .split_once('.')?
+                .0
+                .parse::<u32>()
+                .ok()
+        })
+        .ok_or_else(|| "Could not identify the OpenCode version.".to_owned())
+}
+
 impl Launch {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn command(self, cwd: &Path, data: &Path) -> Result<CommandBuilder, String> {
         let path = locate(self.executable.trim()).ok_or_else(|| {
             format!(
@@ -261,32 +292,7 @@ impl Launch {
             return Err("Agent arguments must be plain text.".into());
         }
         let config = if let Some(settings) = self.open_code {
-            let (program, version_args) = program_and_args(&path, &["--version".into()]);
-            let output = Command::new(program)
-                .args(version_args)
-                .current_dir(cwd)
-                .creation_flags(super::pty::NO_WINDOW)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|error| format!("Could not check OpenCode: {error}"))?;
-            if !output.status.success() {
-                return Err(
-                    "OpenCode did not report a version. Check its executable in Agent settings."
-                        .into(),
-                );
-            }
-            let version = String::from_utf8_lossy(&output.stdout);
-            let major = version
-                .split_whitespace()
-                .find_map(|word| {
-                    word.trim_start_matches('v')
-                        .split_once('.')?
-                        .0
-                        .parse::<u32>()
-                        .ok()
-                })
-                .ok_or("Could not identify the OpenCode version.")?;
-            let v2 = major >= 2;
+            let v2 = open_code_major(&path, cwd)? >= 2;
             if v2 && !args.iter().any(|arg| arg == "--standalone") {
                 args.insert(0, "--standalone".into());
             }

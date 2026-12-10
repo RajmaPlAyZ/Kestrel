@@ -307,3 +307,20 @@ kbd { color: #99a6c0; font-size: 10px; font-family: "Cascadia Code", Consolas, m
 .danger:hover:not(:disabled) { background: #814052; border-color: #ac5b6c; }
 .shortcut-list { display: grid; gap: 7px; }
 .shortcut-list > div { display: flex; justify-content: space-between; gap: 14px; align-items: center; }
+.live-files-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.live-file-list, .runtime-session-list { max-height: 145px; overflow-y: auto; }
+.live-file, .runtime-session { display: flex; width: 100%; min-height: 27px; padding: 4px 6px; align-items: center; gap: 6px; text-align: left; border-radius: 5px; color: #d0d2dd; }
+.live-file:hover:not(:disabled), .runtime-session:hover, .runtime-session.selected { background: #30323c; }
+.live-file svg, .runtime-session svg { flex: none; }
+.live-file small, .runtime-session small { margin-left: auto; color: var(--muted); white-space: nowrap; }
+.runtime-group-label { color: var(--muted); font-size: 11px; padding: 5px 6px; }
+.follow-button { display: flex; align-items: center; gap: 4px; padding: 4px 6px; border-radius: 5px; color: var(--muted); font-size: 11px; }
+.follow-button.enabled { background: #30354d; color: #d0d4ff; }
+.follow-button:hover { background: #36394a; }
+.file-warning { color: #e7b778; flex: none; }
+.disk-change { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 6px 8px; color: #f0c995; border-bottom: 1px solid #574a36; background: #29231d; }
+.disk-change span { flex: 1; }
+.disk-change .button { min-height: 24px; padding-block: 2px; font-size: 11px; }
+.diff-dialog { display: grid; width: min(1000px, 92vw); height: min(700px, 83vh); grid-template-rows: auto auto minmax(0, 1fr); }
+.diff-labels { display: grid; grid-template-columns: 1fr 1fr; color: var(--muted); }
+.diff-content { min-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; }

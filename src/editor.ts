@@ -43,4 +43,5 @@ export function modelLanguage(path: string) {
   )?.id ?? 'plaintext'
 }
 
-export const disposeModel = (path: string) => monaco.editor.getModel(monaco.Uri.file(path))?.dispose()
+export const fileModel = (path: string) => monaco.editor.getModel(monaco.Uri.file(path))
+export const disposeModel = (path: string) => fileModel(path)?.dispose()

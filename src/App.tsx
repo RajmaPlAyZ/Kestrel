@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import Editor, { type OnMount } from '@monaco-editor/react'
+import Editor, { DiffEditor, type OnMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
 import {
   ChevronDown, ChevronRight, Code2, FilePlus2, FolderOpen,
   FolderPlus, GitBranch, Home, LayoutPanelLeft, PanelLeftClose, PanelLeftOpen, Plus,
-  RefreshCw, Send, SquareTerminal, Terminal, Trash2, X,
+  RefreshCw, Send, SquareTerminal, Terminal, Trash2, X, Radio, AlertTriangle,
 } from 'lucide-react'
 import logo from './assets/kestrel.png'
-import { disposeModel, modelLanguage, modelPath } from './editor'
+import { disposeModel, fileModel, modelLanguage, modelPath } from './editor'
 import { Explorer, FileIcon, type Entry } from './Explorer'
 import { TerminalPane, type TerminalStatus } from './TerminalPane'
 import { AgentSettings, availableAgents, loadAgentPreferences, storeAgentPreferences, type Agent, type AgentPreferences, type Launch } from './AgentSettings'
 import { Dropdown, type MenuEntry } from './Dropdown'
 import { CloneProject, chooseInstallers, type Installer } from './ProjectActions'
+import { registerAgent, removeAgent, openRuntimeShell, RuntimeSessions, runtimeAgents, type AgentTab } from './AgentEngine'
+import { useLiveWorkspace, type ChangeBatch, type FileChange, type FileSnapshot, type SaveResult } from './liveWorkspace'
 
 const modes = [
   { id: 'split', title: 'Split Workbench', label: 'Split', icon: LayoutPanelLeft },
@@ -23,14 +25,14 @@ const modes = [
   { id: 'cli', title: 'CLI Terminal', label: 'CLI', icon: Terminal },
 ] as const
 type Mode = typeof modes[number]['id'] | 'home'
-type AgentTab = { sessionId: string; launch: Launch }
-type Buffer = { path: string; name: string; initial: string; saved: string; dirty: boolean }
+type Buffer = { path: string; name: string; initial: string; saved: string; dirty: boolean; disk?: FileSnapshot }
 type Location = { path: string; line: number; column: number }
 type Dialog =
   | { kind: 'file' | 'folder'; parent: string }
   | { kind: 'delete'; entry: Entry }
   | { kind: 'close'; path: string }
   | { kind: 'workspace'; path: string }
+  | { kind: 'reload'; path: string }
 
 const statusLabels: Record<TerminalStatus, string> = {
   idle: 'Idle', starting: 'Starting', ready: 'Connected', stopped: 'Stopped', error: 'Needs attention',
@@ -58,7 +60,13 @@ export function App() {
   const [expanded, setExpanded] = useState(new Set<string>())
   const [selected, setSelected] = useState<Entry | null>(null)
   const [status, setStatus] = useState<Record<string, TerminalStatus>>({ agents: 'idle', cli: 'idle' })
-  const [files, setFiles] = useState<Buffer[]>([])
+  const [files, setFileState] = useState<Buffer[]>([])
+  const filesRef = useRef<Buffer[]>([])
+  const setFiles = useCallback((update: Buffer[] | ((current: Buffer[]) => Buffer[])) => {
+    const next = typeof update === 'function' ? update(filesRef.current) : update
+    filesRef.current = next
+    setFileState(next)
+  }, [])
   const [active, setActive] = useState<string | null>(null)
   const [cursor, setCursor] = useState({ line: 1, column: 1 })
   const [toast, setToast] = useState<{ text: string; error: boolean } | null>(null)
@@ -76,17 +84,25 @@ export function App() {
   const [settings, setSettings] = useState<'agents' | 'connections' | null>(null)
   const [agentTabs, setAgentTabs] = useState<AgentTab[]>([])
   const [activeAgent, setActiveAgent] = useState('agents')
+  const [runtimeLaunching, setRuntimeLaunching] = useState<string | null>(null)
+  const [runtimeOpen, setRuntimeOpen] = useState(false)
+  const [changes, setChanges] = useState<FileChange[]>([])
+  const [showChanges, setShowChanges] = useState(true)
+  const [followChanges, setFollowChanges] = useState(true)
+  const [compare, setCompare] = useState<{ path: string; editor: string; disk: string } | null>(null)
   const [jump, setJump] = useState<Location | null>(null)
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
-  const filesRef = useRef(files)
-  filesRef.current = files
   const saving = useRef(new Set<string>())
+  const applyingDisk = useRef(new Set<string>())
+  const pendingSnapshots = useRef(new Map<string, symbol>())
+  const followRequest = useRef<symbol | null>(null)
   const activeFile = files.find(file => file.path === active)
   const showAgents = Boolean(root && (mode === 'split' || mode === 'agents'))
   const showEditor = Boolean((root || activeFile) && (mode === 'split' || mode === 'code'))
   const showCli = Boolean(root && mode === 'cli')
   const showHome = mode === 'home' || (!root && !showEditor)
   const activeStatus = status[activeAgent] ?? 'idle'
+  useLiveWorkspace(root, onWorkspaceChanges)
 
   const report = (text: string, error = false) => setToast({ text, error })
   useEffect(() => {
@@ -127,6 +143,8 @@ export function App() {
       rootRef.current = next
       setRoot(next)
       setFiles([])
+      pendingSnapshots.current.clear()
+      followRequest.current = null
       setActive(null)
       setJump(null)
       setEntries({})
@@ -135,6 +153,7 @@ export function App() {
       setStatus({ agents: 'starting', cli: 'starting' })
       setAgentTabs([])
       setActiveAgent('agents')
+      setChanges([])
       const nextRecents = [next, ...recents.filter(path => path.toLowerCase() !== next.toLowerCase())].slice(0, 12)
       setRecents(nextRecents)
       localStorage.setItem(recentKey, JSON.stringify(nextRecents))
@@ -185,20 +204,111 @@ export function App() {
     else report(removed === 1 ? 'Deleted 1 installer' : 'Deleted ' + removed + ' installers')
   }
 
-  async function openFile(path: string, location?: Location, label = basename(path)) {
+  async function openFile(path: string, location?: Location, label = basename(path), shouldFollow?: () => boolean) {
     const workspace = rootRef.current
     try {
-      if (!filesRef.current.some(file => file.path === path)) {
+      const existing = filesRef.current.find(file => file.path.toLowerCase() === path.toLowerCase())
+      if (existing) path = existing.path
+      else {
         const content = await invoke<string>('read_file', { path })
-        if (workspace !== rootRef.current) return
+        if (workspace !== rootRef.current || (shouldFollow && !shouldFollow())) return false
         setFiles(current => current.some(file => file.path === path) ? current : [
           ...current, { path, name: label, initial: content, saved: content, dirty: false },
         ])
+        if (workspace) void refreshFile(path, workspace)
       }
+      if (shouldFollow && !shouldFollow()) return false
       setActive(path)
       setMode(current => current === 'split' && workspace ? current : 'code')
       if (location) setJump(location)
-    } catch (error) { report(String(error), true) }
+      return true
+    } catch (error) {
+      if (!shouldFollow) report(String(error), true)
+      return false
+    }
+  }
+
+  function applyDisk(path: string, disk: FileSnapshot, reload = false) {
+    const file = filesRef.current.find(item => item.path === path)
+    if (!file) return
+    const model = fileModel(path)
+    const current = model?.getValue(undefined, true) ?? file.initial
+    const dirty = file.dirty || current !== file.saved
+    if (disk.kind === 'missing' || (!reload && dirty && disk.content !== current && disk.content !== file.saved)) {
+      setFiles(items => items.map(item => item.path === path ? { ...item, disk } : item))
+      return
+    }
+    if (!reload && disk.content === file.saved) {
+      if (file.disk) setFiles(items => items.map(item => item.path === path ? { ...item, disk: undefined } : item))
+      return
+    }
+    if (model && current !== disk.content) {
+      const instance = editorRef.current
+      const view = instance?.getModel() === model ? instance.saveViewState() : null
+      applyingDisk.current.add(path)
+      try { model.setValue(disk.content) }
+      finally { applyingDisk.current.delete(path) }
+      if (view) instance?.restoreViewState(view)
+    }
+    setFiles(items => items.map(item => item.path === path ? {
+      ...item, initial: disk.content, saved: disk.content, dirty: false, disk: undefined,
+    } : item))
+  }
+
+  async function refreshFile(path: string, workspace: string, reload = false) {
+    const ticket = Symbol()
+    pendingSnapshots.current.set(path, ticket)
+    const isCurrent = () => pendingSnapshots.current.get(path) === ticket
+      && rootRef.current === workspace && !saving.current.has(path)
+    try {
+      const disk = await invoke<FileSnapshot>('file_snapshot', { path })
+      if (isCurrent()) applyDisk(path, disk, reload)
+    } catch (error) {
+      if (reload && isCurrent()) report(String(error), true)
+    } finally {
+      if (pendingSnapshots.current.get(path) === ticket) pendingSnapshots.current.delete(path)
+    }
+  }
+
+  function onWorkspaceChanges(batch: ChangeBatch) {
+    const workspace = rootRef.current
+    if (!workspace || batch.root.toLowerCase() !== workspace.toLowerCase()) return
+    const paths = new Set(batch.changes.map(change => change.path.toLowerCase()))
+    const removed = batch.changes.filter(change => change.kind === 'removed').map(change => change.path.toLowerCase() + '\\')
+    const workspacePrefix = workspace.toLowerCase().replace(/\\+$/, '') + '\\'
+    for (const file of filesRef.current) {
+      const path = file.path.toLowerCase()
+      if (path.startsWith(workspacePrefix) && !saving.current.has(file.path)
+        && (batch.rescan || paths.has(path) || removed.some(directory => path.startsWith(directory)))) {
+        void refreshFile(file.path, workspace)
+      }
+    }
+
+    const changedParents = new Set(batch.changes.map(change => dirname(change.path).toLowerCase()))
+    for (const directory of Object.keys(entries)) {
+      const path = directory.toLowerCase()
+      if (changedParents.has(path) || (batch.rescan && directory === workspace)) void loadDirectory(directory, workspace)
+    }
+
+    const visibleChanges = batch.changes.filter(change => change.kind === 'changed' || (
+      change.kind === 'removed' && (filesRef.current.some(file => file.path === change.path) || changes.some(previous => previous.path === change.path))
+    ))
+    if (visibleChanges.length) setChanges(previous => [
+      ...visibleChanges, ...previous.filter(change => !paths.has(change.path.toLowerCase())),
+    ].slice(0, 60))
+
+    if (!followChanges || (mode !== 'split' && mode !== 'code')) return
+    const candidates = visibleChanges.filter(change => change.kind === 'changed' && change.path !== active).slice(0, 6)
+    if (!candidates.length) return
+    const ticket = Symbol()
+    followRequest.current = ticket
+    const shouldFollow = () => rootRef.current === workspace && followRequest.current === ticket
+      && !editorRef.current?.hasTextFocus() && !filesRef.current.some(file => file.dirty)
+    void (async () => {
+      for (const change of candidates) {
+        if (!shouldFollow() || await openFile(change.path, undefined, basename(change.path), shouldFollow)) break
+      }
+    })()
   }
 
   async function openConfig() {
@@ -261,6 +371,7 @@ export function App() {
     setDialog(null)
     if (action.kind === 'close') discard(action.path)
     else if (action.kind === 'workspace') await changeWorkspace(action.path)
+    else if (action.kind === 'reload' && root) await refreshFile(action.path, root, true)
     else if (action.kind === 'delete') {
       try {
         await invoke('delete_path', { path: action.entry.path })
@@ -286,13 +397,21 @@ export function App() {
     const content = model.getValue(undefined, true)
     saving.current.add(file.path)
     try {
-      await invoke('write_file', { path: file.path, content })
+      const result = await invoke<SaveResult>('write_file', { path: file.path, content, expected: file.saved })
+      if (result.kind === 'conflict') {
+        applyDisk(file.path, result.disk)
+        report('The file changed on disk. Review it before saving.', true)
+        return
+      }
       setFiles(current => current.map(candidate => candidate.path === file.path
-        ? { ...candidate, saved: content, dirty: !model.isDisposed() && model.getValue(undefined, true) !== content }
+        ? { ...candidate, saved: content, initial: content, disk: undefined, dirty: !model.isDisposed() && model.getValue(undefined, true) !== content }
         : candidate))
       report('Saved ' + file.name)
     } catch (error) { report(String(error), true) }
-    finally { saving.current.delete(file.path) }
+    finally {
+      saving.current.delete(file.path)
+      if (rootRef.current) void refreshFile(file.path, rootRef.current)
+    }
   }
 
   async function sendSelection() {
@@ -315,14 +434,20 @@ export function App() {
     } catch (error) { report(String(error), true) }
   }
 
-  function launch(agent: Agent) {
+  async function launch(agent: Agent) {
     if (!root) return
-    const sessionId = 'agent-' + crypto.randomUUID()
     const request: Launch = { name: agent.name, executable: agent.executable, args: agent.args }
     if (agent.id === 'opencode') request.openCode = { model: preferences.model, servers: preferences.servers }
-    setAgentTabs(current => [...current, { sessionId, launch: request }])
-    setActiveAgent(sessionId)
-    setMode(current => current === 'split' ? current : 'agents')
+    try {
+      const tab = await registerAgent(root, request)
+      if (rootRef.current !== root) {
+        await removeAgent(tab.sessionId)
+        return
+      }
+      setAgentTabs(current => [...current, tab])
+      setActiveAgent(tab.sessionId)
+      setMode(current => current === 'split' ? current : 'agents')
+    } catch (error) { report(String(error), true) }
   }
 
   async function launchShell() {
@@ -330,13 +455,45 @@ export function App() {
     setActiveAgent('agents')
     setMode(current => current === 'split' ? current : 'agents')
     try {
-      await invoke('run_agent_tab', { target: 'shell', cwd: root })
+      await openRuntimeShell(root)
     } catch (error) { report(String(error), true) }
+  }
+
+  async function launchInRuntime(target: string, label: string) {
+    if (!root || runtimeLaunching) return
+    setRuntimeLaunching(label)
+    setActiveAgent('agents')
+    setRuntimeOpen(true)
+    setMode(current => current === 'split' ? current : 'agents')
+    try {
+      await invoke('open_runtime_agent', { cwd: root, target })
+      if (rootRef.current === root) report(label + ' is ready in Runtime')
+    } catch (error) { report(String(error), true) }
+    finally { setRuntimeLaunching(null) }
+  }
+
+  async function splitRuntime(direction: 'right' | 'down') {
+    if (!root) return
+    setActiveAgent('agents')
+    setMode(current => current === 'split' ? current : 'agents')
+    try { await invoke('split_runtime_pane', { cwd: root, direction }) }
+    catch (error) { report(String(error), true) }
   }
 
   function closeAgent(sessionId: string) {
     setAgentTabs(current => current.filter(tab => tab.sessionId !== sessionId))
     if (activeAgent === sessionId) setActiveAgent('agents')
+    void removeAgent(sessionId).catch(error => report(String(error), true))
+  }
+
+  async function focusRuntimeTab(tabId: string) {
+    if (!root) return
+    try {
+      await invoke('focus_runtime_tab', { cwd: root, tabId })
+      if (rootRef.current !== root) return
+      setActiveAgent('agents')
+      setMode(current => current === 'split' ? current : 'agents')
+    } catch (error) { report(String(error), true) }
   }
 
   function savePreferences(next: AgentPreferences) {
@@ -346,7 +503,7 @@ export function App() {
 
   function onEditorChange(content: string | undefined) {
     const model = editorRef.current?.getModel()
-    if (content === undefined || !activeFile || !model || model.uri.toString() !== modelPath(activeFile.path)) return
+    if (content === undefined || !activeFile || !model || applyingDisk.current.has(activeFile.path) || model.uri.toString() !== modelPath(activeFile.path)) return
     const dirty = model.getValue(undefined, true) !== activeFile.saved
     if (dirty !== activeFile.dirty) setFiles(current => current.map(file => file.path === active ? { ...file, dirty } : file))
   }
@@ -390,11 +547,12 @@ export function App() {
         setDialog(null)
         setSettings(null)
         setShowShortcuts(false)
+        setCompare(null)
         if (!cloning) setShowClone(false)
         if (!deletingInstallers) setCleanup([])
         return
       }
-      if (settings || dialog || showClone || cleanup.length || showShortcuts) return
+      if (settings || dialog || showClone || cleanup.length || showShortcuts || compare) return
       if (!event.ctrlKey || event.metaKey || event.shiftKey) return
       const key = event.key.toLowerCase()
       const nextMode = Number(key) >= 1 && Number(key) <= 4 ? modes[Number(key) - 1] : undefined
@@ -444,8 +602,11 @@ export function App() {
   }
 
   const launchOptions: MenuEntry[][] = [
-    [...availableAgents(preferences).map(agent => ({ label: agent.name, select: () => launch(agent) })),
+    [...availableAgents(preferences).map(agent => ({ label: agent.name, select: () => void launch(agent) })),
       { label: 'Agent shell', disabled: status.agents !== 'ready', select: () => void launchShell() }],
+    runtimeAgents.map(agent => ({ label: agent.name + ' in Runtime', disabled: status.agents !== 'ready' || !!runtimeLaunching, select: () => void launchInRuntime(agent.id, agent.name) })),
+    [{ label: 'Split Runtime right', disabled: status.agents !== 'ready', select: () => void splitRuntime('right') },
+      { label: 'Split Runtime down', disabled: status.agents !== 'ready', select: () => void splitRuntime('down') }],
     [{ label: 'Configure launchers…', select: () => setSettings('agents') }],
   ]
   const menus: { label: string; groups: MenuEntry[][] }[] = [
@@ -468,6 +629,8 @@ export function App() {
         { label: sidebar ? 'Hide sidebar' : 'Show sidebar', detail: 'Ctrl+B', disabled: showHome, select: () => setSidebar(!sidebar) }],
       modes.map(({ id, title }, index) => ({ label: title, detail: 'Ctrl+' + (index + 1), disabled: !root && (id !== 'code' || !activeFile), select: () => setMode(id) })),
       [{ label: 'Agent settings…', select: () => setSettings('connections') },
+        { label: 'Runtime sessions', disabled: !root, select: () => { setSidebar(true); setRuntimeOpen(true); if (showHome) setMode('split') } },
+        { label: followChanges ? 'Stop following file changes' : 'Follow file changes', disabled: !root, select: () => { followRequest.current = null; setFollowChanges(!followChanges) } },
         { label: 'Edit runtime config', select: () => void openConfig() }],
     ] },
     { label: 'Help', groups: [[
@@ -512,6 +675,26 @@ export function App() {
             : <p className="tree-message">No folder open</p>}
         </div>}
       </section>
+      <RuntimeSessions root={root} connected={status.agents === 'ready'} open={runtimeOpen && sidebar && !showHome}
+        toggle={() => setRuntimeOpen(current => !current)} onFocus={id => void focusRuntimeTab(id)} />
+      {root && <section className="sidebar-section live-files">
+        <div className="live-files-heading">
+          <button className="section-toggle" aria-expanded={showChanges} onClick={() => setShowChanges(current => !current)}>
+            {showChanges ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<h2>Live changes</h2>
+          </button>
+          <button className={'follow-button' + (followChanges ? ' enabled' : '')} title="Open changed files while the editor is idle"
+            aria-pressed={followChanges} onClick={() => { followRequest.current = null; setFollowChanges(!followChanges) }}><Radio size={13} /> Follow</button>
+        </div>
+        {showChanges && <div className="live-file-list">
+          {changes.length === 0 && <p className="tree-message">No changes since opening.</p>}
+          {changes.map(change => <button key={change.path} className="live-file" title={change.path}
+            disabled={change.kind === 'removed' && !files.some(file => file.path === change.path)}
+            onClick={() => void openFile(change.path)}>
+            <FileIcon name={basename(change.path)} /><span className="truncate">{change.path.slice(root.replace(/[\\/]+$/, '').length + 1)}</span>
+            {change.kind === 'removed' && <small>Removed</small>}
+          </button>)}
+        </div>}
+      </section>}
       <section className="sidebar-section actions-section">
         <button className="side-row" title="Send selection (Ctrl+Alt+H)" onClick={() => void sendSelection()} disabled={!activeFile || activeStatus !== 'ready'}><Send size={15} /><span>Send selection</span></button>
       </section>
@@ -529,7 +712,7 @@ export function App() {
       </header>
       {files.length > 0 && mode !== 'home' && <div className="file-tabs" aria-label="Open files">
         {files.map(file => <div key={file.path} className={'file-tab' + (file.path === active && showEditor ? ' active' : '')}>
-          <button className="file-select" title={file.name} onClick={() => void openFile(file.path)}><FileIcon name={file.name} /><span>{file.name}</span>{file.dirty && <span className="dirty-dot" title="Unsaved changes" />}</button>
+          <button className="file-select" title={file.name} onClick={() => void openFile(file.path)}><FileIcon name={file.name} /><span>{file.name}</span>{file.disk ? <AlertTriangle className="file-warning" size={13} aria-label="Changed on disk" /> : file.dirty && <span className="dirty-dot" title="Unsaved changes" />}</button>
           <button className="icon-button file-close" title={'Close ' + file.name} aria-label={'Close ' + file.name} onClick={() => closeFile(file.path)}><X size={13} /></button>
         </div>)}
       </div>}
@@ -543,24 +726,36 @@ export function App() {
           <div className="agent-tab-bar">
             <div className="agent-tabs" aria-label="Agent terminals">
               <button className={'agent-tab' + (activeAgent === 'agents' ? ' active' : '')} aria-pressed={activeAgent === 'agents'} onClick={() => setActiveAgent('agents')}><SquareTerminal size={15} /> Runtime</button>
-              {agentTabs.map(({ sessionId, launch }) => <div className={'agent-tab-group' + (sessionId === activeAgent ? ' active' : '')} key={sessionId}>
-                <button className="agent-tab" aria-pressed={sessionId === activeAgent} onClick={() => setActiveAgent(sessionId)}>{launch.name}</button>
-                <button className="icon-button agent-tab-close" aria-label={'Close ' + launch.name + ' tab'} onClick={() => closeAgent(sessionId)}><X size={13} /></button>
+              {agentTabs.map(({ sessionId, name: agentName }) => <div className={'agent-tab-group' + (sessionId === activeAgent ? ' active' : '')} key={sessionId}>
+                <button className="agent-tab" aria-pressed={sessionId === activeAgent} onClick={() => setActiveAgent(sessionId)}>
+                  <span className={'status-dot ' + (status[sessionId] ?? 'starting')} title={statusLabels[status[sessionId] ?? 'starting']} />{agentName}
+                </button>
+                <button className="icon-button agent-tab-close" aria-label={'Close ' + agentName + ' tab'} onClick={() => closeAgent(sessionId)}><X size={13} /></button>
               </div>)}
             </div>
             <Dropdown label="Quick launch" className="launch-dropdown" groups={launchOptions}
               expanded={dropdown === 'launch'} change={open => setDropdown(open ? 'launch' : null)}><Plus size={17} /></Dropdown>
-            <div className="pane-state" title={statusLabels[activeStatus]}><span className={'status-dot ' + activeStatus} /><span>{statusLabels[activeStatus]}</span></div>
+            <div className="pane-state" title={statusLabels[activeStatus]}><span className={'status-dot ' + activeStatus} /><span>{activeAgent === 'agents' && runtimeLaunching ? 'Starting ' + runtimeLaunching : statusLabels[activeStatus]}</span></div>
           </div>
           <div className="terminal-view" hidden={activeAgent !== 'agents'}>
             <TerminalPane kind="agents" cwd={root} visible={showAgents && activeAgent === 'agents'} onStatus={onStatus} onFile={(...args) => void openTerminalFile(...args)} />
           </div>
-          {agentTabs.map(({ sessionId, launch }) => <div className="terminal-view" hidden={activeAgent !== sessionId} key={sessionId}>
-            <TerminalPane kind="agent" sessionId={sessionId} launch={launch} cwd={root} visible={showAgents && activeAgent === sessionId} onStatus={onStatus} onFile={(...args) => void openTerminalFile(...args)} />
+          {agentTabs.map(({ sessionId, name: agentName }) => <div className="terminal-view" hidden={activeAgent !== sessionId} key={sessionId}>
+            <TerminalPane kind="agent" sessionId={sessionId} name={agentName} cwd={root} visible={showAgents && activeAgent === sessionId} onStatus={onStatus} onFile={(...args) => void openTerminalFile(...args)} />
           </div>)}
         </section>
         <section className="pane editor-pane" hidden={!showEditor}>
           <div className="pane-header"><Code2 size={16} /><strong>Code Editor</strong>{activeFile && <span>{activeFile.name}</span>}</div>
+          {activeFile?.disk && <div className="disk-change" role="status">
+            <AlertTriangle size={14} /><span>{activeFile.disk.kind === 'missing' ? 'File removed from disk' : 'File changed on disk'}</span>
+            {activeFile.disk.kind === 'text' && <>
+              <button className="button" onClick={() => {
+                const disk = activeFile.disk
+                if (disk?.kind === 'text') setCompare({ path: activeFile.path, editor: fileModel(activeFile.path)?.getValue() ?? activeFile.initial, disk: disk.content })
+              }}>Compare</button>
+              <button className="button" onClick={() => setDialog({ kind: 'reload', path: activeFile.path })}>Reload</button>
+            </>}
+          </div>}
           {!activeFile && <div className="editor-empty"><Code2 size={30} /><p>Open a file from the Project Explorer.</p></div>}
           <div className="editor-host" hidden={!activeFile}>
             {(root || activeFile) && <Editor theme="kestrel" path={activeFile ? modelPath(activeFile.path) : undefined}
@@ -591,7 +786,7 @@ export function App() {
     </div>}
     {dialog && <div className="dialog-backdrop" onKeyDown={focusFirst}>
       <form className="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" onSubmit={event => { event.preventDefault(); void confirmDialog() }}>
-        <h2 id="dialog-title">{dialog.kind === 'file' ? 'New File' : dialog.kind === 'folder' ? 'New Folder' : dialog.kind === 'delete' ? 'Delete ' + dialog.entry.name : 'Discard unsaved changes?'}</h2>
+        <h2 id="dialog-title">{dialog.kind === 'file' ? 'New File' : dialog.kind === 'folder' ? 'New Folder' : dialog.kind === 'delete' ? 'Delete ' + dialog.entry.name : dialog.kind === 'reload' ? 'Reload from disk?' : 'Discard unsaved changes?'}</h2>
         {(dialog.kind === 'file' || dialog.kind === 'folder')
           ? <label>Name <input autoFocus value={name} onChange={event => setName(event.target.value)} /></label>
           : <p>{dialog.kind === 'delete'
@@ -599,11 +794,19 @@ export function App() {
               : 'Any unsaved edits will be lost.'}</p>}
         <div className="dialog-actions">
           <button autoFocus={dialog.kind !== 'file' && dialog.kind !== 'folder'} type="button" className="button" onClick={() => setDialog(null)}>Cancel</button>
-          <button className="button primary" type="submit">{dialog.kind === 'file' || dialog.kind === 'folder' ? 'Create' : dialog.kind === 'delete' ? 'Delete' : 'Discard'}</button>
+          <button className="button primary" type="submit">{dialog.kind === 'file' || dialog.kind === 'folder' ? 'Create' : dialog.kind === 'delete' ? 'Delete' : dialog.kind === 'reload' ? 'Reload' : 'Discard'}</button>
         </div>
       </form>
     </div>}
     {settings && <AgentSettings preferences={preferences} tab={settings} onSave={savePreferences} onClose={() => setSettings(null)} />}
+    {compare && <div className="dialog-backdrop">
+      <section className="dialog diff-dialog" role="dialog" aria-modal="true" aria-labelledby="diff-title">
+        <header className="settings-header"><h2 id="diff-title" className="truncate">{basename(compare.path)}</h2><button autoFocus className="icon-button" aria-label="Close comparison" onClick={() => setCompare(null)}><X size={17} /></button></header>
+        <div className="diff-labels"><span>Editor</span><span>On disk</span></div>
+        <div className="diff-content"><DiffEditor original={compare.editor} modified={compare.disk} language={modelLanguage(compare.path)} theme="kestrel"
+          options={{ readOnly: true, originalEditable: false, renderSideBySide: true, automaticLayout: true, minimap: { enabled: false } }} /></div>
+      </section>
+    </div>}
     {showClone && <CloneProject close={() => setShowClone(false)} onBusy={setCloning} done={path => { setShowClone(false); openRecent(path) }} />}
     {cleanup.length > 0 && <div className="dialog-backdrop">
       <section className="dialog project-dialog" role="dialog" aria-modal="true" aria-labelledby="cleanup-title">
