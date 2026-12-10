@@ -55,4 +55,3 @@ tsconfig.json
 public/
 
 # Bundled Zig toolchain — downloaded on-demand by build.rs, not committed
-zig-x86_64-windows-0.16.0/
