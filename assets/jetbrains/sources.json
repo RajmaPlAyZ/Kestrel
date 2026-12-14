@@ -8,6 +8,11 @@
     "folder-vendor": "nodes/libraryFolder_dark.svg",
     "folder-test": "nodes/testRoot_dark.svg",
     "file": "fileTypes/anyType_dark.svg",
+    "java": "fileTypes/java_dark.svg",
+    "archive": "fileTypes/archive_dark.svg",
+    "config": "fileTypes/config_dark.svg",
+    "docker": "fileTypes/docker_dark.svg",
+    "text": "fileTypes/text_dark.svg",
     "typescript": "fileTypes/typeScript_dark.svg",
     "javascript": "fileTypes/javaScript_dark.svg",
     "json": "fileTypes/json_dark.svg",
@@ -34,6 +39,7 @@
     "shell": "fileTypes/shell_dark.svg",
     "gitignore": "fileTypes/gitignore.svg"
   },
+  "kestrel_artwork": ["c.svg", "cpp.svg"],
   "additional_sources": {
     "rust.svg": "https://github.com/intellij-rust/intellij-rust/blob/master/src/main/resources/icons/rust_dark.svg",
     "python.svg": "https://github.com/JetBrains/intellij-community/blob/master/python/python-parser/resources/icons/com/jetbrains/python/parser/expui/python_dark.svg"

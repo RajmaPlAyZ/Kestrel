@@ -1,4 +1,5 @@
 //! Project-wide session snapshots, independent of which agent or editor writes a file.
+use crate::palette;
 use crate::process::{CommandOutput, HELPER_TIMEOUT};
 use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
@@ -10,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-const LIMIT: u64 = 2 * 1024 * 1024;
+const LIMIT: u64 = crate::preview::EDIT_LIMIT;
 const TOTAL_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_COUNT_LIMIT: usize = 20_000;
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub struct Change {
     pub added: usize,
     pub removed: usize,
     pub binary: bool,
+    pub unsaved: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -87,18 +89,25 @@ fn collect(
     Ok(())
 }
 
-pub fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String> {
-    scan_with_budget(root, previous, TOTAL_LIMIT)
+pub fn scan(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    invalidated: &BTreeSet<PathBuf>,
+) -> Result<Snapshot, String> {
+    scan_with_budget(root, previous, invalidated, TOTAL_LIMIT)
 }
 
 fn scan_with_budget(
     root: &Path,
     previous: Option<&Snapshot>,
+    invalidated: &BTreeSet<PathBuf>,
     mut budget: u64,
 ) -> Result<Snapshot, String> {
     let mut paths = BTreeSet::new();
     // Git honors the project's ignore rules; non-Git projects use a recursive walk.
-    let git = crate::project_files::git_path()
+    let git_executable = crate::project_files::git_path();
+    let git = git_executable
+        .as_ref()
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -118,7 +127,20 @@ fn scan_with_budget(
                 .creation_flags(crate::runtime::NO_WINDOW)
                 .bounded_output(HELPER_TIMEOUT)
         });
-    if let Some(output) = git.as_ref().ok().filter(|o| o.status.success()) {
+    if let Some(output) = git.as_ref().ok().filter(|o| {
+        // An explicitly opened folder may sit inside another repository's
+        // ignored tree. Treat it as its own workspace when Git sees no files.
+        o.status.success()
+            && (!o.stdout.is_empty()
+                || !git_executable.as_ref().is_some_and(|git| {
+                    Command::new(git)
+                        .current_dir(root)
+                        .args(["check-ignore", "--quiet", "--", "."])
+                        .creation_flags(crate::runtime::NO_WINDOW)
+                        .bounded_output(HELPER_TIMEOUT)
+                        .is_ok_and(|result| result.status.success())
+                }))
+    }) {
         let names = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
         paths.extend(
             names
@@ -130,7 +152,6 @@ fn scan_with_budget(
                         && !p
                             .components()
                             .any(|c| matches!(c, std::path::Component::ParentDir))
-                        && !ignored(p)
                 }),
         );
     } else {
@@ -153,17 +174,23 @@ fn scan_with_budget(
             continue;
         }
         // Reject paths traversing junctions out of the workspace.
-        if !fs::canonicalize(&path)
-            .map_err(|e| e.to_string())?
-            .starts_with(&canonical_root)
-        {
+        let canonical = match fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if !canonical.starts_with(&canonical_root) {
             continue;
         }
         let modified = metadata.modified().ok();
         let bytes = if metadata.len() <= LIMIT && metadata.len() <= budget {
-            if let Some(old) = previous.and_then(|s| s.0.get(&relative)).filter(|old| {
-                old.len == metadata.len() && old.modified == modified && old.bytes.is_some()
-            }) {
+            if let Some(old) = previous
+                .filter(|_| !relative.ancestors().any(|path| invalidated.contains(path)))
+                .and_then(|s| s.0.get(&relative))
+                .filter(|old| {
+                    old.len == metadata.len() && old.modified == modified && old.bytes.is_some()
+                })
+            {
                 old.bytes.clone()
             } else {
                 let file = match fs::File::open(&path) {
@@ -182,7 +209,7 @@ fn scan_with_budget(
         };
         if let Some(bytes) = &bytes {
             budget -= bytes.len() as u64;
-        } else if metadata.len() <= LIMIT {
+        } else {
             limited = true;
         }
         files.insert(
@@ -275,26 +302,63 @@ pub fn report(baseline: &Snapshot, snapshot: Snapshot) -> Report {
         if before.zip(after).is_some_and(|(a, b)| equal(a, b)) {
             continue;
         }
-        let (added, removed, binary) = if let Some((a, b)) = source(before).zip(source(after)) {
-            let lines = diff(a, b);
+        changes.push(change(path.clone(), before.cloned(), after.cloned(), false));
+    }
+    Report { snapshot, changes }
+}
+
+fn change(path: PathBuf, before: Option<File>, after: Option<File>, unsaved: bool) -> Change {
+    let (added, removed, binary) =
+        if let Some((before, after)) = source(before.as_ref()).zip(source(after.as_ref())) {
+            let lines = diff(before, after);
             (
-                lines.iter().filter(|l| l.0 == '+').count(),
-                lines.iter().filter(|l| l.0 == '-').count(),
+                lines.iter().filter(|line| line.0 == '+').count(),
+                lines.iter().filter(|line| line.0 == '-').count(),
                 false,
             )
         } else {
             (0, 0, true)
         };
-        changes.push(Change {
-            path: path.clone(),
-            before: before.cloned(),
-            after: after.cloned(),
-            added,
-            removed,
-            binary,
-        });
+    Change {
+        path,
+        before,
+        after,
+        added,
+        removed,
+        binary,
+        unsaved,
     }
-    Report { snapshot, changes }
+}
+
+fn buffer_file(text: String) -> File {
+    let len = text.len() as u64;
+    File {
+        bytes: (len <= LIMIT).then(|| Arc::new(text.into_bytes())),
+        len,
+        modified: None,
+    }
+}
+
+impl Report {
+    pub fn include_buffers(&mut self, buffers: Vec<(PathBuf, String, String)>) {
+        let mut changes: BTreeMap<_, _> = std::mem::take(&mut self.changes)
+            .into_iter()
+            .map(|change| (change.path.clone(), change))
+            .collect();
+        for (path, disk, buffer) in buffers {
+            if disk == buffer {
+                continue;
+            }
+            let edit = change(
+                path.clone(),
+                Some(buffer_file(disk)),
+                Some(buffer_file(buffer)),
+                true,
+            );
+            changes.insert(path, edit);
+        }
+        self.changes = changes.into_values().collect();
+    }
 }
 
 pub fn display_diff(change: &Change) -> Vec<(char, String)> {
@@ -315,6 +379,9 @@ pub fn display_diff(change: &Change) -> Vec<(char, String)> {
 }
 
 pub fn undo(root: &Path, change: &Change) -> Result<(), String> {
+    if change.unsaved {
+        return Err("Use the editor to undo unsaved edits.".into());
+    }
     let path = crate::project::safe_target(root, &root.join(&change.path))?;
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
         return Err("Cannot undo a linked file.".into());
@@ -340,37 +407,133 @@ pub fn undo(root: &Path, change: &Change) -> Result<(), String> {
     crate::file_safety::change(&path, expected, replacement).map_err(|error| error.to_string())
 }
 
+impl Change {
+    fn status(&self) -> &'static str {
+        if self.unsaved {
+            "Unsaved"
+        } else if self.before.is_none() {
+            "Added"
+        } else if self.after.is_none() {
+            "Deleted"
+        } else {
+            "Modified"
+        }
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.unsaved
+            && self.before.as_ref().is_none_or(|file| file.bytes.is_some())
+            && self.after.as_ref().is_none_or(|file| file.bytes.is_some())
+    }
+}
+
 impl crate::App {
+    pub(crate) fn change_row<'a>(
+        &'a self,
+        change: &'a Change,
+        compact: bool,
+    ) -> iced::Element<'a, crate::Message> {
+        use crate::{MONO, Message, color, control_style};
+        use iced::{
+            Fill,
+            widget::{button, container, row, text},
+        };
+        let selected = self.change_selection.as_ref() == Some(&change.path);
+        iced::widget::responsive(move |size| {
+            let path = change.path.to_string_lossy();
+            let status = change.status();
+            let mut entries = row![].spacing(6).align_y(iced::Center);
+            let show_counts = !change.binary && (change.added > 0 || change.removed > 0);
+            let mut reserved = 43.;
+            let name_width = 12.;
+            if show_counts {
+                reserved +=
+                    (format!("+{} −{}", change.added, change.removed).len() as f32 * 7.) + 9.;
+            }
+            let show_status = !compact || change.unsaved || !show_counts;
+            if show_status {
+                reserved += status.len() as f32 * 7. + 6.;
+            }
+            entries = entries
+                .push(crate::icons::jetbrains(crate::entry_icon(&path, false), 16))
+                .push(
+                    container(
+                        text(crate::editor::compact_label(
+                            &path,
+                            size.width - reserved,
+                            name_width,
+                        ))
+                        .font(MONO)
+                        .size(name_width)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    )
+                    .width(Fill)
+                    .clip(true),
+                );
+            if show_status {
+                entries = entries.push(text(status).size(11).color(color(if change.unsaved {
+                    0xe7bf7d
+                } else {
+                    palette::SECONDARY
+                })));
+            }
+            if show_counts {
+                entries = entries
+                    .push(
+                        text(format!("+{}", change.added))
+                            .font(MONO)
+                            .size(11)
+                            .color(color(0x65ce99)),
+                    )
+                    .push(
+                        text(format!("−{}", change.removed))
+                            .font(MONO)
+                            .size(11)
+                            .color(color(0xed7777)),
+                    );
+            }
+            crate::editor::editor_hint(
+                button(entries.width(Fill).clip(true))
+                    .padding([5, 8])
+                    .width(Fill)
+                    .style(move |_, status| control_style(status, selected))
+                    .on_press(Message::ReviewChange(change.path.clone())),
+                format!("{path}\n{status}"),
+            )
+        })
+        .height(32)
+        .into()
+    }
+
     pub(crate) fn changes_view(&self) -> iced::Element<'_, crate::Message> {
         use crate::{Layout, MONO, Message, color, icon_label, quiet, surface};
         use iced::{
             Fill,
             widget::{button, column, container, row, scrollable, space, text},
         };
-        let first = self
-            .changes
-            .first()
-            .map(|c| Message::ReviewChange(c.path.clone()));
         let header = container(
             row![
                 crate::icon("difference", 24),
                 column![
-                    text(format!("Edited {} files", self.changes.len())).size(16),
-                    text("Changes since opening · all agents and editors")
+                    text(format!("Changes · {}", self.changes.len())).size(16),
+                    text("Saved since opening and unsaved editor changes")
                         .size(12)
-                        .color(color(0xa0a7b4))
+                        .color(color(palette::SECONDARY))
                 ]
                 .spacing(4),
                 space::horizontal(),
                 button(text("Undo").size(13))
                     .padding([8, 12])
                     .on_press_maybe(
-                        (!self.changes.is_empty()).then_some(Message::UndoChanges(None))
+                        self.changes
+                            .iter()
+                            .any(Change::can_undo)
+                            .then_some(Message::UndoChanges(None))
                     )
                     .style(|_, status| crate::control_style(status, false)),
-                button(text("View changes").size(13))
+                button(text("Refresh").size(13))
                     .padding([8, 12])
-                    .on_press_maybe(first)
+                    .on_press(Message::RefreshChanges)
                     .style(|_, status| crate::control_style(status, true)),
             ]
             .spacing(14)
@@ -378,55 +541,14 @@ impl crate::App {
         )
         .padding([12, 14])
         .width(Fill)
-        .style(|_| surface(0x272829));
-        let files = self.changes.iter().fold(column![].spacing(1), |rows, c| {
-            let status = if c.before.is_none() {
-                "Added"
-            } else if c.after.is_none() {
-                "Deleted"
-            } else {
-                "Modified"
-            };
-            let selected = self.change_selection.as_ref() == Some(&c.path);
-            rows.push(
-                button(
-                    row![
-                        crate::icons::jetbrains(
-                            crate::entry_icon(&c.path.to_string_lossy(), false),
-                            18
-                        ),
-                        text(c.path.to_string_lossy()).size(14).width(Fill),
-                        text(if c.binary {
-                            "Binary / large file"
-                        } else {
-                            status
-                        })
-                        .size(11)
-                        .color(color(0x9399a5)),
-                        text(if c.binary {
-                            String::new()
-                        } else {
-                            format!("+{}", c.added)
-                        })
-                        .size(14)
-                        .color(color(0x53cb8b)),
-                        text(if c.binary {
-                            String::new()
-                        } else {
-                            format!("−{}", c.removed)
-                        })
-                        .size(14)
-                        .color(color(0xf16e6e))
-                    ]
-                    .spacing(12)
-                    .align_y(iced::Center),
-                )
-                .padding([8, 12])
-                .width(Fill)
-                .style(move |_, status| crate::control_style(status, selected))
-                .on_press(Message::ReviewChange(c.path.clone())),
-            )
-        });
+        .style(|_| surface(palette::PANEL));
+        let files = column(
+            self.changes
+                .iter()
+                .map(|change| self.change_row(change, false)),
+        )
+        .spacing(1)
+        .width(Fill);
         let list: iced::Element<'_, Message> = if self.changes.is_empty() {
             container(
                 text(if let Some(error) = &self.change_error {
@@ -437,13 +559,13 @@ impl crate::App {
                     "No saved changes since opening this project."
                 })
                 .size(14)
-                .color(color(0xa0a7b4)),
+                .color(color(palette::SECONDARY)),
             )
             .padding(24)
             .width(Fill)
             .into()
         } else {
-            container(scrollable(files))
+            container(scrollable(files).style(crate::scrollbar_style).width(Fill))
                 .max_height(if self.change_selection.is_some() {
                     220
                 } else {
@@ -452,31 +574,58 @@ impl crate::App {
                 .into()
         };
         let card = container(column![header, list]).width(Fill).style(|_| {
-            surface(0x1c1d1e).border(iced::border::rounded(14).color(color(0x353638)).width(1))
+            surface(palette::SIDEBAR).border(
+                iced::border::rounded(14)
+                    .color(color(palette::BORDER))
+                    .width(1),
+            )
         });
-        let mut content = column![card].spacing(16).padding(14).height(Fill);
+        let mut content = column![card].spacing(12).padding(14).height(Fill);
+        if let Some(message) = self
+            .change_error
+            .as_ref()
+            .filter(|_| !self.changes.is_empty())
+        {
+            content = content.push(text(message).size(12).color(color(0xe4bc79)));
+        }
         if let Some(change) = self
             .change_selection
             .as_ref()
             .and_then(|p| self.changes.iter().find(|c| &c.path == p))
         {
-            let can_undo = change.before.as_ref().is_none_or(|f| f.bytes.is_some())
-                && change.after.as_ref().is_none_or(|f| f.bytes.is_some());
-            let heading = row![
-                text(change.path.to_string_lossy()).size(14).width(Fill),
-                button("Open file")
-                    .on_press_maybe(change.after.as_ref().map(|_| Message::OpenFile(
-                        self.project.as_ref().unwrap().join(&change.path)
-                    )))
-                    .style(|_, status| crate::control_style(status, false)),
-                button("Undo file")
-                    .on_press_maybe(
-                        can_undo.then_some(Message::UndoChanges(Some(change.path.clone())))
-                    )
-                    .style(|_, status| crate::control_style(status, false))
-            ]
-            .spacing(8)
-            .align_y(iced::Center);
+            let path = change.path.to_string_lossy();
+            let heading = iced::widget::responsive(move |size| {
+                row![
+                    crate::editor::editor_hint(
+                        container(
+                            text(crate::editor::compact_label(&path, size.width - 195., 12.))
+                                .font(MONO)
+                                .size(12)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                        )
+                        .clip(true)
+                        .width(Fill),
+                        path.to_string(),
+                    ),
+                    button("Open file")
+                        .on_press_maybe(change.after.as_ref().map(|_| Message::OpenFile(
+                            self.project.as_ref().unwrap().join(&change.path)
+                        )))
+                        .style(|_, status| crate::control_style(status, false)),
+                    button("Undo file")
+                        .on_press_maybe(
+                            change
+                                .can_undo()
+                                .then_some(Message::UndoChanges(Some(change.path.clone())))
+                        )
+                        .style(|_, status| crate::control_style(status, false))
+                ]
+                .spacing(8)
+                .align_y(iced::Center)
+                .clip(true)
+                .into()
+            })
+            .height(32);
             let lines = display_diff(change);
             let mut visible = vec![false; lines.len()];
             for (i, (kind, _)) in lines.iter().enumerate().filter(|(_, line)| line.0 != ' ') {
@@ -488,7 +637,10 @@ impl crate::App {
             let mut rows = column![].spacing(0);
             let mut count = 0;
             let mut gap = false;
-            for (i, (kind, line)) in lines.iter().enumerate() {
+            let (mut old_line, mut new_line) = (0, 0);
+            for (i, (kind, line)) in lines.into_iter().enumerate() {
+                old_line += usize::from(kind != '+');
+                new_line += usize::from(kind != '-');
                 if !visible[i] {
                     gap = true;
                     continue;
@@ -499,7 +651,7 @@ impl crate::App {
                 }
                 if gap {
                     rows = rows.push(
-                        container(text("⋯").font(MONO).size(12).color(color(0x798493)))
+                        container(text("⋯").font(MONO).size(12).color(color(palette::MUTED)))
                             .padding([4, 12]),
                     );
                     gap = false;
@@ -507,13 +659,45 @@ impl crate::App {
                 let (ink, bg) = match kind {
                     '+' => (0x82d6a6, 0x183025),
                     '-' => (0xf0a0a0, 0x382124),
-                    _ => (0xbfc4ce, 0x17181b),
+                    _ => (palette::TEXT, palette::BACKGROUND),
                 };
                 rows = rows.push(
-                    container(text(format!("{kind} {line}")).font(MONO).size(12))
-                        .padding([3, 12])
+                    container(
+                        row![
+                            text(if kind == '+' {
+                                String::new()
+                            } else {
+                                old_line.to_string()
+                            })
+                            .width(48)
+                            .align_x(iced::Right)
+                            .font(MONO)
+                            .size(11)
+                            .color(color(palette::SECONDARY)),
+                            text(if kind == '-' {
+                                String::new()
+                            } else {
+                                new_line.to_string()
+                            })
+                            .width(48)
+                            .align_x(iced::Right)
+                            .font(MONO)
+                            .size(11)
+                            .color(color(palette::SECONDARY)),
+                            text(kind.to_string()).width(14).font(MONO).size(12),
+                            text(line)
+                                .font(MONO)
+                                .size(12)
+                                .width(Fill)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        ]
+                        .spacing(8)
                         .width(Fill)
-                        .style(move |_| surface(bg).color(color(ink))),
+                        .clip(true),
+                    )
+                    .padding([3, 12])
+                    .width(Fill)
+                    .style(move |_| surface(bg).color(color(ink))),
                 );
                 count += 1;
             }
@@ -523,14 +707,30 @@ impl crate::App {
                         .size(13),
                 );
             }
+            if !change.binary && change.added == 0 && change.removed == 0 {
+                rows = rows.push(container(text("No line changes.").size(13)).padding([8, 12]));
+            }
+            if change.unsaved {
+                rows = column![
+                    container(
+                        text("Unsaved buffer compared with the last loaded or saved version.")
+                            .size(12)
+                    )
+                    .padding([8, 12]),
+                    rows,
+                ];
+            }
             content = content.push(
                 container(
                     column![
                         container(heading)
                             .padding(12)
                             .width(Fill)
-                            .style(|_| surface(0x23252a)),
-                        scrollable(rows).height(Fill)
+                            .style(|_| surface(palette::PANEL)),
+                        scrollable(rows)
+                            .height(Fill)
+                            .width(Fill)
+                            .style(crate::scrollbar_style)
                     ]
                     .height(Fill),
                 )
@@ -540,13 +740,13 @@ impl crate::App {
             content = content.push(space::vertical()).push(row![
                 icon_label("code", "Return to editor", Message::Layout(Layout::Editor)),
                 space::horizontal(),
-                quiet("Refresh", Message::Tick)
+                quiet("Refresh", Message::RefreshChanges)
             ]);
         }
         container(content)
             .height(Fill)
             .width(Fill)
-            .style(|_| surface(0x151619))
+            .style(|_| surface(palette::BACKGROUND))
             .into()
     }
 }
@@ -554,12 +754,17 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan(root: &Path, previous: Option<&Snapshot>) -> Result<Snapshot, String> {
+        super::scan(root, previous, &BTreeSet::new())
+    }
+
     #[test]
     fn snapshots_bound_retained_content_and_report_partial_coverage() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "12345678").unwrap();
         fs::write(dir.path().join("b.txt"), "abcdefgh").unwrap();
-        let snapshot = scan_with_budget(dir.path(), None, 8).unwrap();
+        let snapshot = scan_with_budget(dir.path(), None, &BTreeSet::new(), 8).unwrap();
         assert!(snapshot.1);
         assert_eq!(
             snapshot
@@ -570,7 +775,7 @@ mod tests {
                 .sum::<usize>(),
             8
         );
-        let cached = scan_with_budget(dir.path(), Some(&snapshot), 8).unwrap();
+        let cached = scan_with_budget(dir.path(), Some(&snapshot), &BTreeSet::new(), 8).unwrap();
         assert!(cached.1);
         assert_eq!(cached.0.len(), 2);
     }
@@ -620,5 +825,76 @@ mod tests {
         let base = scan(d.path(), None).unwrap();
         fs::write(&p, [0, 2]).unwrap();
         assert!(report(&base, scan(d.path(), None).unwrap()).changes[0].binary);
+    }
+
+    #[test]
+    fn watched_replacement_is_detected_even_when_size_and_timestamp_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("agent.rs");
+        fs::write(&path, "first\n").unwrap();
+        let baseline = scan(root, None).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "other\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let invalidated = BTreeSet::from([PathBuf::from("agent.rs")]);
+        let snapshot = super::scan(root, Some(&baseline), &invalidated).unwrap();
+        let report = report(&baseline, snapshot);
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(
+            display_diff(&report.changes[0]),
+            vec![('-', "first".into()), ('+', "other".into())]
+        );
+    }
+
+    #[test]
+    fn an_opened_folder_ignored_by_a_parent_repository_is_still_tracked() {
+        let Some(git) = crate::project_files::git_path() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path();
+        assert!(
+            Command::new(git)
+                .current_dir(parent)
+                .args(["init", "-q"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::write(parent.join(".gitignore"), "/ignored/\n").unwrap();
+        let workspace = parent.join("ignored");
+        fs::create_dir(&workspace).unwrap();
+        let baseline = scan(&workspace, None).unwrap();
+        fs::write(workspace.join("agent.rs"), "fn main() {}\n").unwrap();
+        let result = report(&baseline, scan(&workspace, None).unwrap());
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].added, 1);
+    }
+
+    #[test]
+    fn unsaved_buffers_show_real_line_diffs_without_touching_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = PathBuf::from("a.rs");
+        fs::write(root.join(&path), "original\n").unwrap();
+        let baseline = scan(root, None).unwrap();
+        let mut report = report(&baseline, baseline.clone());
+        report.include_buffers(vec![(path.clone(), "original\n".into(), "edited\n".into())]);
+        let change = &report.changes[0];
+        assert!(change.unsaved);
+        assert_eq!((change.added, change.removed), (1, 1));
+        assert_eq!(
+            display_diff(change),
+            vec![('-', "original".into()), ('+', "edited".into())]
+        );
+        assert!(!change.can_undo());
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "original\n");
     }
 }

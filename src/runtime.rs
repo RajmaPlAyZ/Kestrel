@@ -1,4 +1,5 @@
 //! Embedded Herdr runtime: installation, configuration, and the socket helper.
+use crate::palette;
 use crate::process::{CommandOutput, HELPER_TIMEOUT};
 
 use std::env;
@@ -86,6 +87,9 @@ pub(crate) fn smoke(bytes: &[u8]) -> Result<(), String> {
     }
     let runtime =
         Runtime::install(bytes, "Kestrel/Smoke", false).map_err(|error| error.to_string())?;
+    // Use a predictable prompt in the isolated smoke profile, independent of PowerShell profiles.
+    fs::write(&runtime.config, "[terminal]\ndefault_shell = \"cmd.exe\"\n")
+        .map_err(|error| error.to_string())?;
     runtime.refresh_config()?;
     let client = RuntimeClient::new(&runtime, directory.path());
     let mut command = Command::new(&runtime.exe);
@@ -111,10 +115,14 @@ pub(crate) fn smoke(bytes: &[u8]) -> Result<(), String> {
             .ok_or("Smoke session has no focused pane")?;
         client.request(&[
             "pane",
-            "run",
+            "wait-output",
             pane,
-            "cmd.exe /d /c \"echo runtime-ok>marker.txt\"",
+            "--regex",
+            "> *$",
+            "--timeout",
+            "12000",
         ])?;
+        client.request(&["pane", "run", pane, "echo runtime-ok>marker.txt"])?;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             if fs::read_to_string(directory.path().join("marker.txt"))
@@ -219,6 +227,40 @@ impl Runtime {
         }
         doc["update"]["version_check"] = value(false);
         doc["update"]["manifest_check"] = value(false);
+        // The host has its own scroll controls. Avoid drawing a second rail in the PTY.
+        if !doc.get("ui").is_some_and(Item::is_table_like) {
+            doc["ui"] = Item::Table(Table::new());
+        }
+        if doc["ui"].get("pane_scrollbars").is_none() {
+            doc["ui"]["pane_scrollbars"] = value(false);
+        }
+        // Style the embedded client without changing the user's standalone Herdr config.
+        if !doc.get("theme").is_some_and(Item::is_table_like) {
+            doc["theme"] = Item::Table(Table::new());
+        }
+        doc["theme"]["auto_switch"] = value(false);
+        if !doc["theme"].get("custom").is_some_and(Item::is_table_like) {
+            doc["theme"]["custom"] = Item::Table(Table::new());
+        }
+        let colors = &mut doc["theme"]["custom"];
+        for (key, rgb) in [
+            ("accent", palette::ACCENT),
+            ("panel_bg", palette::BACKGROUND),
+            ("sidebar_bg", palette::FIELD),
+            ("active_row_bg", palette::HOVER),
+            ("selection_bg", palette::ACTIVE),
+            ("surface0", palette::SIDEBAR),
+            ("surface1", palette::PANEL),
+            ("surface_dim", palette::FIELD),
+            ("overlay0", palette::MUTED),
+            ("overlay1", palette::SECONDARY),
+            ("text", palette::TEXT),
+            ("subtext0", palette::SECONDARY),
+            ("blue", palette::ACCENT),
+            ("mauve", palette::ACCENT),
+        ] {
+            colors[key] = value(palette::hex(rgb));
+        }
         // The workbench reserves Ctrl+B for its own sidebar.
         if !doc.get("keys").is_some_and(Item::is_table) {
             doc["keys"] = Item::Table(Table::new());
@@ -370,14 +412,18 @@ mod install_tests {
             active_config: directory.path().join("runtime.toml"),
             data: directory.path().to_owned(),
         };
-        let source = r#"
+        let source = r##"
 [keys]
 prefix = "ctrl+a"
+
+[theme]
+auto_switch = true
+custom = { panel_bg = "#222222", green = "#8fcaa3" }
 
 [[custom_agents]]
 name = "Example"
 command = "example-agent"
-"#;
+"##;
         fs::write(&runtime.config, source).unwrap();
         runtime.refresh_config().unwrap();
 
@@ -387,6 +433,27 @@ command = "example-agent"
             .unwrap();
         assert!(active.get("custom_agents").is_none());
         assert_eq!(active["keys"]["prefix"].as_str(), Some("ctrl+a"));
+        assert_eq!(active["ui"]["pane_scrollbars"].as_bool(), Some(false));
+        assert_eq!(active["theme"]["auto_switch"].as_bool(), Some(false));
+        assert_eq!(
+            active["theme"]["custom"]["panel_bg"].as_str(),
+            Some("#00171f")
+        );
+        assert_eq!(
+            active["theme"]["custom"]["selection_bg"].as_str(),
+            Some("#014f86")
+        );
+        assert_eq!(active["theme"]["custom"]["green"].as_str(), Some("#8fcaa3"));
+        assert_eq!(fs::read_to_string(&runtime.config).unwrap(), source);
+
+        let source = "[ui]\npane_scrollbars = true\n";
+        fs::write(&runtime.config, source).unwrap();
+        runtime.refresh_config().unwrap();
+        let active = fs::read_to_string(&runtime.active_config)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(active["ui"]["pane_scrollbars"].as_bool(), Some(true));
         assert_eq!(fs::read_to_string(&runtime.config).unwrap(), source);
     }
 

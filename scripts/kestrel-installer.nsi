@@ -6,10 +6,14 @@ SetCompressorDictSize 32
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "WinVer.nsh"
+!include "WinMessages.nsh"
 !include "x64.nsh"
+!include "Sections.nsh"
 
 !define APP_KEY "Software\Kestrel\Installer"
 !define ARP_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Kestrel"
+!define FOLDER_VERB "Software\Classes\Directory\shell\Kestrel.Open"
+!define BACKGROUND_VERB "Software\Classes\Directory\Background\shell\Kestrel.Open"
 
 Name "Kestrel ${VERSION}"
 OutFile "${SETUP_EXE}"
@@ -36,11 +40,12 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "See the included license notices."
 !define MUI_WELCOMEPAGE_TEXT "Set up the native Windows workbench with the code editor and embedded Herdr runtime.$\r$\n$\r$\nSetup runs offline."
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose where to install Kestrel. Setup also adds Kestrel to the Start menu and Windows Installed apps."
 !define MUI_FINISHPAGE_TITLE "Kestrel is ready"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\kestrel-native.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\kestrel.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Open Kestrel"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -48,6 +53,23 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "See the included license notices."
 !insertmacro MUI_LANGUAGE "English"
 
 Var SetupMutex
+
+!macro UpdateUserPath mode
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_MODE", w "${mode}")'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_DIRECTORY", w "$INSTDIR")'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_SCRIPT", w "$INSTDIR\kestrel-path.ps1")'
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "try { & ([scriptblock]::Create([IO.File]::ReadAllText($$env:KESTREL_PATH_SCRIPT))); exit 0 } catch { Write-Error $$_; exit 1 }"'
+    Pop $0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_MODE", p 0)'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_DIRECTORY", p 0)'
+    System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_SCRIPT", p 0)'
+    ${If} $0 == 0
+        SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=2000
+    ${Else}
+        DetailPrint "Windows user PATH could not be updated."
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Setup could not update your Windows user PATH. Check setup details for the Windows error." /SD IDOK
+    ${EndIf}
+!macroend
 
 Function .onInit
     SetShellVarContext current
@@ -76,24 +98,28 @@ Function .onInit
         SetErrorLevel 1
         Quit
     ${EndIf}
+    Call LoadChoices
 FunctionEnd
 
-Section "Kestrel"
+Section "Kestrel" Core
+    SectionIn RO
     SetOutPath "$INSTDIR"
     ClearErrors
-    File /oname=kestrel-native.new "${APP_EXE}"
+    File /oname=kestrel.new "${APP_EXE}"
     IfErrors install_failed
-    System::Call 'kernel32::MoveFileExW(w "$INSTDIR\kestrel-native.new", w "$INSTDIR\kestrel-native.exe", i 9)i.r0'
+    System::Call 'kernel32::MoveFileExW(w "$INSTDIR\kestrel.new", w "$INSTDIR\kestrel.exe", i 9)i.r0'
     StrCmp $0 0 install_failed
     File /oname=THIRD-PARTY-LICENSE.txt "${LICENSE_FILE}"
+    File /oname=kestrel-path.ps1 "${PATH_SCRIPT}"
     ClearErrors
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     IfErrors install_failed
-    CreateShortcut "$SMPROGRAMS\Kestrel.lnk" "$INSTDIR\kestrel-native.exe" "" "$INSTDIR\kestrel-native.exe" 0
+    CreateShortcut "$SMPROGRAMS\Kestrel.lnk" "$INSTDIR\kestrel.exe" "" "$INSTDIR\kestrel.exe" 0
+    Delete "$INSTDIR\kestrel-native.exe"
     WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${ARP_KEY}" "DisplayName" "Kestrel"
     WriteRegStr HKCU "${ARP_KEY}" "DisplayVersion" "${VERSION}"
-    WriteRegStr HKCU "${ARP_KEY}" "DisplayIcon" "$INSTDIR\kestrel-native.exe,0"
+    WriteRegStr HKCU "${ARP_KEY}" "DisplayIcon" "$INSTDIR\kestrel.exe,0"
     WriteRegStr HKCU "${ARP_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${ARP_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKCU "${ARP_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
@@ -101,12 +127,61 @@ Section "Kestrel"
     WriteRegDWORD HKCU "${ARP_KEY}" "NoRepair" 1
     Goto installed
 install_failed:
-    Delete "$INSTDIR\kestrel-native.new"
+    Delete "$INSTDIR\kestrel.new"
     MessageBox MB_OK|MB_ICONSTOP "Setup could not update the installation. Close Kestrel and run Setup again." /SD IDOK
     SetErrorLevel 1
     Abort
 installed:
 SectionEnd
+
+Section "Add Kestrel to PATH (current user)" PathOption
+    WriteRegDWORD HKCU "${APP_KEY}" "PathEnabled" 1
+    !insertmacro UpdateUserPath Add
+SectionEnd
+
+Section "Add Open with Kestrel to Explorer" ExplorerOption
+    WriteRegDWORD HKCU "${APP_KEY}" "ExplorerEnabled" 1
+    WriteRegStr HKCU "${FOLDER_VERB}" "" "Open with Kestrel"
+    WriteRegStr HKCU "${FOLDER_VERB}" "Icon" '"$INSTDIR\kestrel.exe",0'
+    WriteRegStr HKCU "${FOLDER_VERB}\command" "" '"$INSTDIR\kestrel.exe" "%1\."'
+    WriteRegStr HKCU "${BACKGROUND_VERB}" "" "Open with Kestrel"
+    WriteRegStr HKCU "${BACKGROUND_VERB}" "Icon" '"$INSTDIR\kestrel.exe",0'
+    WriteRegStr HKCU "${BACKGROUND_VERB}\command" "" '"$INSTDIR\kestrel.exe" "%V\."'
+SectionEnd
+
+Section "-Apply integration choices"
+    ${IfNot} ${SectionIsSelected} ${PathOption}
+        WriteRegDWORD HKCU "${APP_KEY}" "PathEnabled" 0
+        !insertmacro UpdateUserPath Remove
+    ${EndIf}
+    ${IfNot} ${SectionIsSelected} ${ExplorerOption}
+        WriteRegDWORD HKCU "${APP_KEY}" "ExplorerEnabled" 0
+        DeleteRegKey HKCU "${FOLDER_VERB}"
+        DeleteRegKey HKCU "${BACKGROUND_VERB}"
+    ${EndIf}
+    System::Call 'shell32::SHChangeNotify(l 0x08000000, i 0, p 0, p 0)'
+SectionEnd
+
+Function LoadChoices
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${APP_KEY}" "PathEnabled"
+    ${IfNot} ${Errors}
+    ${AndIf} $0 == 0
+        !insertmacro UnselectSection ${PathOption}
+    ${EndIf}
+    ClearErrors
+    ReadRegDWORD $0 HKCU "${APP_KEY}" "ExplorerEnabled"
+    ${IfNot} ${Errors}
+    ${AndIf} $0 == 0
+        !insertmacro UnselectSection ${ExplorerOption}
+    ${EndIf}
+FunctionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+    !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Install the Kestrel editor and embedded Runtime."
+    !insertmacro MUI_DESCRIPTION_TEXT ${PathOption} "Run kestrel . from a new terminal window."
+    !insertmacro MUI_DESCRIPTION_TEXT ${ExplorerOption} "Open a folder from its context menu or from the background inside it."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function un.onInit
     SetShellVarContext current
@@ -122,17 +197,32 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-    IfFileExists "$INSTDIR\kestrel-native.exe" 0 removed_app
+    IfFileExists "$INSTDIR\kestrel-native.exe" 0 remove_current
     ClearErrors
     Delete "$INSTDIR\kestrel-native.exe"
     IfErrors uninstall_failed
-removed_app:
+remove_current:
+    IfFileExists "$INSTDIR\kestrel.exe" 0 removed_binaries
+    ClearErrors
+    Delete "$INSTDIR\kestrel.exe"
+    IfErrors uninstall_failed
+removed_binaries:
+    IfFileExists "$INSTDIR\kestrel-path.ps1" 0 no_path_script
+    !insertmacro UpdateUserPath Remove
+no_path_script:
+    DeleteRegKey HKCU "${FOLDER_VERB}"
+    DeleteRegKey HKCU "${BACKGROUND_VERB}"
+    System::Call 'shell32::SHChangeNotify(l 0x08000000, i 0, p 0, p 0)'
     Delete "$SMPROGRAMS\Kestrel.lnk"
     Delete "$INSTDIR\THIRD-PARTY-LICENSE.txt"
+    Delete "$INSTDIR\kestrel-path.ps1"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKCU "${ARP_KEY}"
-    DeleteRegKey HKCU "${APP_KEY}"
+    DeleteRegValue HKCU "${APP_KEY}" "InstallDir"
+    DeleteRegValue HKCU "${APP_KEY}" "PathEnabled"
+    DeleteRegValue HKCU "${APP_KEY}" "ExplorerEnabled"
+    DeleteRegKey /ifempty HKCU "${APP_KEY}"
     Goto removed
 uninstall_failed:
     MessageBox MB_OK|MB_ICONEXCLAMATION "Close Kestrel before uninstalling it." /SD IDOK

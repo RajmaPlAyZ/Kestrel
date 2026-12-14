@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     },
 };
 
-const LIMIT: u64 = 2 * 1024 * 1024;
+use crate::preview::EDIT_LIMIT;
 
 fn normalized(path: &Path) -> String {
     crate::runtime::display_path(path).to_lowercase()
@@ -71,7 +71,7 @@ fn recovery(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
             "pathUtf16": path.as_os_str().encode_wide().collect::<Vec<_>>()
         }))?,
     )?;
-    // Keep at most 100 previous-file copies (at most 200 MiB of content).
+    // Keep the newest recovery copies within the existing disk budget.
     let mut entries: Vec<_> = fs::read_dir(&directory)?
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -83,11 +83,16 @@ fn recovery(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
         .collect();
     entries.sort_by_key(|(modified, _)| *modified);
-    let excess = entries.len().saturating_sub(100);
-    for (_, old) in entries.into_iter().take(excess) {
-        if old != backup {
+    let mut retained = 1;
+    let mut retained_bytes = bytes.len() as u64;
+    for (_, old) in entries.into_iter().rev().filter(|(_, old)| old != &backup) {
+        let size = old.metadata().map_or(0, |metadata| metadata.len());
+        if retained == 100 || retained_bytes + size > 200 * 1024 * 1024 {
             let _ = fs::remove_file(&old);
             let _ = fs::remove_file(old.with_extension("json"));
+        } else {
+            retained += 1;
+            retained_bytes += size;
         }
     }
     Ok(backup)
@@ -98,9 +103,9 @@ pub(crate) fn change(
     expected: Option<&[u8]>,
     replacement: Option<&[u8]>,
 ) -> io::Result<()> {
-    if !path.is_absolute() || replacement.is_some_and(|bytes| bytes.len() as u64 > LIMIT) {
+    if !path.is_absolute() || replacement.is_some_and(|bytes| bytes.len() as u64 > EDIT_LIMIT) {
         return Err(io::Error::other(
-            "Choose an absolute text-file path smaller than 2 MiB.",
+            "Choose an absolute text-file path and keep the file within 8 MiB.",
         ));
     }
     let parent = path
@@ -137,7 +142,7 @@ pub(crate) fn change(
     check_location(&file, path)?;
     let handle = file.as_raw_handle();
     let mut current = Vec::new();
-    (&mut file).take(LIMIT + 1).read_to_end(&mut current)?;
+    (&mut file).take(EDIT_LIMIT + 1).read_to_end(&mut current)?;
     if Some(current.as_slice()) != expected {
         return Err(io::Error::other(
             "The file changed on disk. Refresh before changing it.",
@@ -179,7 +184,7 @@ mod tests {
     #[test]
     fn guarded_changes_refuse_stale_writes_and_keep_recovery() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file.txt");
+        let path = dir.path().canonicalize().unwrap().join("file.txt");
         fs::write(&path, "first").unwrap();
         let writer = OpenOptions::new()
             .read(true)

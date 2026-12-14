@@ -1,4 +1,5 @@
-//! Google Material Icons, bundled with the app for offline use.
+//! Bundled icon artwork for the workbench.
+use crate::palette;
 use iced::{
     Font,
     widget::{Text, text},
@@ -23,15 +24,15 @@ static CODEPOINTS: LazyLock<HashMap<&'static str, char>> = LazyLock::new(|| {
 /// Accepts any name in Google's complete bundled icon catalog, plus UI aliases.
 pub fn icon(name: &str, size: u32) -> Text<'static> {
     let (material, tint) = match name {
-        "sidebar" => ("vertical_split", 0xb5b8cd),
-        "split" => ("view_quilt", 0xb5b8cd),
-        "branch" => ("account_tree", 0xb5b8cd),
-        "trash" => ("delete_outline", 0xb5b8cd),
-        "plus" => ("add", 0xb5b8cd),
-        "new-file" => ("note_add", 0xb5b8cd),
-        "new-folder" => ("create_new_folder", 0xb5b8cd),
-        "chevron" => ("chevron_right", 0x9399a5),
-        "down" => ("expand_more", 0x9399a5),
+        "sidebar" => ("vertical_split", palette::SECONDARY),
+        "split" => ("view_quilt", palette::SECONDARY),
+        "branch" => ("account_tree", palette::SECONDARY),
+        "trash" => ("delete_outline", palette::SECONDARY),
+        "plus" => ("add", palette::SECONDARY),
+        "new-file" => ("note_add", palette::SECONDARY),
+        "new-folder" => ("create_new_folder", palette::SECONDARY),
+        "chevron" => ("chevron_right", palette::MUTED),
+        "down" => ("expand_more", palette::MUTED),
         "open" => ("folder_open", 0xc6c9ed),
         "folder" => ("folder", 0x90a4ae),
         "folder-src" => ("snippet_folder", 0x76c96b),
@@ -50,7 +51,7 @@ pub fn icon(name: &str, size: u32) -> Text<'static> {
         "binary" => ("terminal", 0xe97853),
         "database" => ("storage", 0xe6c34a),
         "file" => ("insert_drive_file", 0x90a4ae),
-        other => (other, 0xb5b8cd),
+        other => (other, palette::SECONDARY),
     };
     let glyph = CODEPOINTS.get(material).copied().unwrap_or('\u{e24d}');
     text(glyph.to_string())
@@ -75,7 +76,28 @@ pub fn entry_icon(name: &str, directory: bool) -> &'static str {
             _ => "folder",
         };
     }
-    match name.rsplit('.').next().unwrap_or("") {
+    // Some project files carry their type in the name instead of a suffix.
+    match name.rsplit(['/', '\\']).next().unwrap_or(&name) {
+        "dockerfile"
+        | "containerfile"
+        | ".dockerignore"
+        | "compose.yaml"
+        | "compose.yml"
+        | "docker-compose.yaml"
+        | "docker-compose.yml" => return "docker",
+        "makefile" | "gnumakefile" | "cmakelists.txt" | ".editorconfig" | ".env" => return "config",
+        ".gitignore" | ".gitattributes" | ".gitmodules" => return "gitignore",
+        "license" | "licence" | "readme" | "changelog" => return "text",
+        name if name.starts_with("dockerfile.") || name.starts_with("containerfile.") => {
+            return "docker";
+        }
+        name if name.starts_with(".env.") => return "config",
+        _ => {}
+    }
+    match name.rsplit_once('.').map_or("", |(_, extension)| extension) {
+        "c" => "c",
+        "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "inl" => "cpp",
+        "java" => "java",
         "rs" => "rust",
         "ts" | "tsx" => "typescript",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
@@ -85,13 +107,18 @@ pub fn entry_icon(name: &str, directory: bool) -> &'static str {
         "yaml" | "yml" => "yaml",
         "lock" => "lock",
         "md" | "mdx" => "markdown",
-        "exe" | "dll" | "bin" => "binary",
-        "pdb" | "db" | "sqlite" => "database",
+        "exe" | "dll" | "bin" | "obj" | "o" | "lib" | "class" | "wasm" => "binary",
+        "db" | "sqlite" | "sqlite3" | "sql" => "database",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "jar" => "archive",
+        "txt" | "log" | "csv" | "tsv" => "text",
+        "ini" | "cfg" | "conf" | "properties" | "cmake" | "mk" => "config",
         "css" | "scss" | "sass" => "css",
         "html" | "htm" => "html",
         "xml" | "svg" => "xml",
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" => "image",
-        "sh" | "ps1" | "bat" | "cmd" => "shell",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "bmp" | "avif" | "tiff" | "tif" => {
+            "image"
+        }
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd" => "shell",
         "gitignore" => "gitignore",
         _ => "file",
     }
@@ -114,6 +141,13 @@ static JETBRAINS: LazyLock<HashMap<&'static str, iced::widget::svg::Handle>> =
             "folder-vendor",
             "folder-test",
             "file",
+            "c",
+            "cpp",
+            "java",
+            "archive",
+            "config",
+            "docker",
+            "text",
             "rust",
             "python",
             "typescript",
@@ -144,7 +178,7 @@ static JETBRAINS: LazyLock<HashMap<&'static str, iced::widget::svg::Handle>> =
         ]
     });
 
-/// Original JetBrains dark-theme SVG artwork; embedded and scaled without rasterization.
+/// Bundled dark-theme SVG artwork, scaled without rasterization.
 pub fn jetbrains(name: &str, size: u32) -> iced::widget::Svg<'static> {
     iced::widget::svg(JETBRAINS.get(name).unwrap_or(&JETBRAINS["file"]).clone())
         .width(size)
@@ -190,7 +224,11 @@ pub fn rail(name: &str, selected: bool) -> iced::widget::Svg<'static> {
         .width(20)
         .height(20)
         .style(move |_, _| iced::widget::svg::Style {
-            color: Some(crate::color(if selected { 0xe5e6f0 } else { 0x999fb0 })),
+            color: Some(crate::color(if selected {
+                palette::TEXT
+            } else {
+                0x999fb0
+            })),
         })
 }
 
@@ -227,8 +265,106 @@ pub fn agent(id: &str, name: &str, size: u32) -> iced::Element<'static, crate::M
         .into()
 }
 
+// Rounded outlines and small color accents keep these controls readable at toolbar size.
+static WORKBENCH: LazyLock<HashMap<&'static str, iced::widget::svg::Handle>> = LazyLock::new(
+    || {
+        let artwork = [
+            (
+                "new-file",
+                r##"
+            <path d="M12 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v3M12 3v5h5"
+                  stroke="#a5d8ff" fill="#264e75"/>
+            <path d="M7 12h4m-4 4h2" stroke="#a5d8ff"/>
+            <path d="M18 13v8m-4-4h8" stroke="#d0b7ff"/>
+        "##,
+            ),
+            (
+                "new-folder",
+                r##"
+            <path d="M12 20H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5l2 2h8a2 2 0 0 1 2 2v3"
+                  stroke="#ffd38f" fill="#644e39"/>
+            <path d="M3 10h17" stroke="#ffd38f"/>
+            <path d="M18 14v7m-3.5-3.5h7" stroke="#9ef2d8"/>
+        "##,
+            ),
+            (
+                "refresh",
+                r##"
+            <path d="M5 8a8 8 0 0 1 13-2l2 3M20 4v5h-5" stroke="#b2f3e4"/>
+            <path d="M19 16a8 8 0 0 1-13 2l-2-3m0 5v-5h5" stroke="#70d7bc"/>
+        "##,
+            ),
+            (
+                "split",
+                r##"
+            <rect x="2.5" y="4" width="19" height="16" rx="3" stroke="#b6dcff" fill="#294d80"/>
+            <path d="M12 5v14" stroke="#b6dcff"/>
+            <path d="M6 9h2.5m-2.5 4h2.5" stroke="#9cf1dc"/>
+            <path d="M15.5 9H18m-2.5 4H18" stroke="#d7bbff"/>
+        "##,
+            ),
+            (
+                "smart_toy",
+                r##"
+            <path d="M12 7V4m-9 7v5m18-5v5" stroke="#d6baff"/>
+            <circle cx="12" cy="3" r="1.5" fill="#a7f3df"/>
+            <rect x="5" y="7" width="14" height="13" rx="4" stroke="#d6baff" fill="#57457e"/>
+            <path d="M9 12v1m6-1v1" stroke="#c1ffe8"/>
+            <path d="M10.5 16h3" stroke="#d6baff"/>
+        "##,
+            ),
+            (
+                "plus",
+                r##"
+            <circle cx="12" cy="12" r="9" stroke="#8be6bd" fill="#255d57"/>
+            <path d="M12 7.5v9m-4.5-4.5h9" stroke="#d2ffeb"/>
+        "##,
+            ),
+            (
+                "code",
+                r##"
+            <path d="m7.5 6.5-5 5.5 5 5.5" stroke="#97d6ff"/>
+            <path d="m16.5 6.5 5 5.5-5 5.5" stroke="#c3adff"/>
+            <path d="m14 4.5-4 15" stroke="#ffd391"/>
+        "##,
+            ),
+            (
+                "terminal",
+                r##"
+            <rect x="2.5" y="4" width="19" height="16" rx="3" stroke="#94e0f5" fill="#173d55"/>
+            <path d="m7 8.5 3.5 3.5L7 15.5m6.5 0H17" stroke="#aff0bc"/>
+        "##,
+            ),
+            (
+                "difference",
+                r##"
+            <path d="M5 6H3v14a1 1 0 0 0 1 1h13" stroke="#a7aef1"/>
+            <rect x="7" y="3" width="14" height="15" rx="2.5" stroke="#d7c2ff" fill="#453e72"/>
+            <path d="M14 6v5m-2.5-2.5h5" stroke="#adf5ca"/>
+            <path d="M11.5 14.5h5" stroke="#ffb7a9"/>
+        "##,
+            ),
+        ];
+        artwork
+        .into_iter()
+        .map(|(name, shapes)| {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>{shapes}</svg>"
+            );
+            (name, iced::widget::svg::Handle::from_memory(svg.into_bytes()))
+        })
+        .collect()
+    },
+);
+
 /// Compact toolbar set: 16px grid, 1.5px strokes, and a 2px safe area.
 pub fn toolbar(name: &str, size: u32) -> iced::Element<'static, crate::Message> {
+    if let Some(artwork) = WORKBENCH.get(name) {
+        return iced::widget::svg(artwork.clone())
+            .width(size)
+            .height(size)
+            .into();
+    }
     toolbar_tinted(
         name,
         size,
@@ -264,4 +400,30 @@ pub fn toolbar_tinted(name: &str, size: u32, tint: u32) -> iced::Element<'static
     .width(size as f32).height(size as f32)
     .style(move |_, _| iced::widget::svg::Style { color: Some(crate::color(tint)) })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognized_file_types_resolve_to_bundled_artwork() {
+        for (name, expected) in [
+            ("main.c", "c"),
+            ("src/main.CPP", "cpp"),
+            ("Main.JAVA", "java"),
+            (r"project\nested\Dockerfile.dev", "docker"),
+            (r"project\nested\.env.local", "config"),
+            ("bundle.tar.gz", "archive"),
+            ("README", "text"),
+            ("screen.png", "image"),
+            ("DESIGN.md", "markdown"),
+            ("code.html", "html"),
+            ("unknown.ssss", "file"),
+        ] {
+            assert_eq!(entry_icon(name, false), expected);
+            assert!(JETBRAINS.contains_key(expected));
+        }
+        assert_eq!(entry_icon("main.c", true), "folder");
+    }
 }

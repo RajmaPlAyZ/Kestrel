@@ -6,7 +6,10 @@ mod diagnostics;
 mod editor;
 mod file_safety;
 mod git;
+mod home;
 mod icons;
+mod palette;
+mod preview;
 mod process;
 mod project;
 mod project_files;
@@ -22,7 +25,7 @@ use iced::widget::{
 use iced::{Color, Element, Fill, Font, Subscription, Task, Theme, keyboard};
 use iced_term::{Terminal, TerminalView, settings::BackendSettings};
 use icons::{entry_icon, icon};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -45,28 +48,33 @@ fn configure_graphics_backend() {
 }
 
 fn main() -> iced::Result {
-    if std::env::args().nth(1).as_deref() == Some("--runtime-smoke") {
+    let startup = std::env::args_os().nth(1);
+    if startup.as_deref() == Some(std::ffi::OsStr::new("--runtime-smoke")) {
         let result = runtime::smoke(RUNTIME);
         eprintln!("Runtime smoke: {result:?}");
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     configure_graphics_backend();
     eprintln!("kestrel-native: main entered");
-    let result = iced::application(App::boot, App::update, App::view)
-        .title("Kestrel")
-        .theme(theme)
-        .subscription(App::subscription)
-        .default_font(Font::with_name("Segoe UI"))
-        .font(icons::FONT_BYTES)
-        .window(iced::window::Settings {
-            size: iced::Size::new(1360.0, 850.0),
-            min_size: Some(iced::Size::new(800.0, 530.0)),
-            decorations: false,
-            icon: iced::window::icon::from_file_data(LOGO, None).ok(),
-            exit_on_close_request: false,
-            ..Default::default()
-        })
-        .run();
+    let result = iced::application(
+        move || App::boot(startup.clone().map(PathBuf::from)),
+        App::update,
+        App::view,
+    )
+    .title("Kestrel")
+    .theme(theme)
+    .subscription(App::subscription)
+    .default_font(Font::with_name("Segoe UI"))
+    .font(icons::FONT_BYTES)
+    .window(iced::window::Settings {
+        size: iced::Size::new(1360.0, 850.0),
+        min_size: Some(iced::Size::new(800.0, 530.0)),
+        decorations: false,
+        icon: iced::window::icon::from_file_data(LOGO, None).ok(),
+        exit_on_close_request: false,
+        ..Default::default()
+    })
+    .run();
     eprintln!("kestrel-native: exited {result:?}");
     result
 }
@@ -100,6 +108,8 @@ enum Menu {
     Agents,
     Explorer,
     RuntimeTab,
+    EditorFiles,
+    EditorPath,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +150,7 @@ enum ResizeTarget {
 
 #[derive(Debug, Clone)]
 enum Message {
+    MascotTick(Instant),
     BeginResize(ResizeTarget),
     PointerMoved(iced::Point),
     EndResize,
@@ -162,6 +173,7 @@ enum Message {
     EditorTerminal,
     Navigate(i32),
     ChangesLoaded(u64, bool, Result<changes::Report, String>),
+    RefreshChanges,
     ReviewChange(PathBuf),
     UndoChanges(Option<PathBuf>),
     UndoChangesConfirmed(u64, Vec<changes::Change>, bool),
@@ -215,6 +227,11 @@ enum Message {
     DeleteEntry,
     DeleteConfirmed(PathBuf, PathBuf, bool),
     OpenFile(PathBuf),
+    EditorFocus,
+    CopyFilePath(PathBuf),
+    PreviewPage(bool),
+    RefreshPreview,
+    ToggleSvg,
     CloseFile(PathBuf),
     FileClosed(PathBuf, bool),
     Edit(text_editor::Action, usize),
@@ -271,6 +288,7 @@ struct App {
     active: Option<u64>,
     next_id: u64,
     home: bool,
+    mascot: home::Mascot,
     sidebar: bool,
     sidebar_page: SidebarPage,
     git_status: Option<Result<git::Status, String>>,
@@ -311,6 +329,7 @@ struct App {
     scanning_agents: bool,
     installing_agent: Option<String>,
     editor_terminal: bool,
+    editor_focus: bool,
     history: Vec<PathBuf>,
     history_index: Option<usize>,
     navigating: bool,
@@ -321,6 +340,8 @@ struct App {
     change_selection: Option<PathBuf>,
     change_polling: bool,
     change_due: Instant,
+    change_recheck: Instant,
+    change_invalidated: BTreeSet<PathBuf>,
     change_error: Option<String>,
 }
 
@@ -347,6 +368,7 @@ impl Default for App {
             active: None,
             next_id: 0,
             home: true,
+            mascot: home::Mascot::default(),
             sidebar: true,
             sidebar_page: SidebarPage::Files,
             git_status: None,
@@ -387,6 +409,7 @@ impl Default for App {
             scanning_agents: false,
             installing_agent: None,
             editor_terminal: false,
+            editor_focus: false,
             history: Vec::new(),
             history_index: None,
             navigating: false,
@@ -397,16 +420,36 @@ impl Default for App {
             change_selection: None,
             change_polling: false,
             change_due: Instant::now(),
+            change_recheck: Instant::now(),
+            change_invalidated: BTreeSet::new(),
             change_error: None,
         }
     }
 }
 
 impl App {
-    fn boot() -> (Self, Task<Message>) {
+    fn boot(startup: Option<PathBuf>) -> (Self, Task<Message>) {
         let mut app = Self::default();
         let detect = app.update(Message::ScanAgents);
-        (app, detect)
+        let open = startup.map_or_else(Task::none, |path| {
+            match fs::canonicalize(&path).map(|path| PathBuf::from(runtime::display_path(&path))) {
+                Ok(path) if path.is_dir() => app.update(Message::Project(Some(path))),
+                Ok(path) if path.is_file() => {
+                    let project = app.update(Message::Project(path.parent().map(PathBuf::from)));
+                    if app.project.is_some() {
+                        Task::batch([project, app.update(Message::OpenFile(path))])
+                    } else {
+                        project
+                    }
+                }
+                Ok(_) => app.update(Message::Notice("Choose a file or folder.")),
+                Err(error) => {
+                    app.notice = format!("Cannot open {}: {error}", path.display());
+                    Task::none()
+                }
+            }
+        });
+        (app, Task::batch([detect, open]))
     }
 
     fn active_file(&self) -> Option<&Document> {
@@ -416,7 +459,9 @@ impl App {
 
     fn active_file_mut(&mut self) -> Option<&mut Document> {
         let path = self.active_document.as_ref()?;
-        self.documents.iter_mut().find(|file| &file.path == path)
+        self.documents
+            .iter_mut()
+            .find(|file| &file.path == path && file.preview.is_none())
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -523,11 +568,16 @@ impl App {
             subscriptions
                 .push(iced::time::every(Duration::from_secs(2)).map(|_| Message::RuntimePoll));
         }
+        if self.home && self.settings.page.is_none() {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(16)).map(Message::MascotTick));
+        }
         Subscription::batch(subscriptions)
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::MascotTick(now) => self.mascot.advance(now),
             Message::BeginResize(target) => {
                 let start = match target {
                     ResizeTarget::Sidebar => iced::Size::new(self.sidebar_width, 0.),
@@ -701,6 +751,12 @@ impl App {
                 return self.paste_into_terminal(&payload, "Debug code");
             }
             Message::HotReload => {
+                if self
+                    .active_file()
+                    .is_some_and(|file| file.preview.is_some())
+                {
+                    return self.update(Message::RefreshPreview);
+                }
                 if let Some(file) = self.active_file_mut()
                     && let Err(e) = file.save()
                 {
@@ -741,7 +797,7 @@ impl App {
             Message::ChangesLoaded(generation, initial, result) => {
                 if generation == self.change_generation {
                     self.change_polling = false;
-                    self.change_due = Instant::now() + Duration::from_secs(1);
+                    self.change_due = Instant::now() + Duration::from_millis(650);
                     match result {
                         Ok(report) => {
                             if initial {
@@ -754,13 +810,28 @@ impl App {
                                     .is_some_and(|snapshot| snapshot.1);
                             self.change_snapshot = Some(report.snapshot);
                             self.changes = report.changes;
-                            self.change_error = limited.then(|| "Snapshot memory limit reached (64 MiB). Some previews and undo are unavailable.".into());
+                            if self.change_selection.as_ref().is_none_or(|path| {
+                                !self.changes.iter().any(|change| &change.path == path)
+                            }) {
+                                self.change_selection =
+                                    self.changes.first().map(|change| change.path.clone());
+                            }
+                            self.change_error = limited.then(|| "Some files exceed the snapshot limits. Their file status is available, but line diffs and undo may be unavailable.".into());
                         }
-                        Err(error) => self.change_error = Some(error),
+                        Err(error) => {
+                            self.change_error = Some(error);
+                            self.change_recheck = Instant::now();
+                        }
                     }
                 }
             }
+            Message::RefreshChanges => {
+                self.change_due = Instant::now();
+                self.change_recheck = Instant::now();
+                return self.update(Message::Tick);
+            }
             Message::ReviewChange(path) => {
+                self.editor_focus = false;
                 self.change_selection = Some(path);
                 self.layout = Layout::Group;
                 self.home = false;
@@ -769,6 +840,7 @@ impl App {
                 let selected: Vec<_> = self
                     .changes
                     .iter()
+                    .filter(|change| change.can_undo())
                     .filter(|c| path.as_ref().is_none_or(|p| p == &c.path))
                     .cloned()
                     .collect();
@@ -815,10 +887,12 @@ impl App {
                     }
                     self.notice = format!("Restored {restored} files. {}", errors.join("; "));
                     self.change_due = Instant::now();
+                    self.change_recheck = Instant::now();
                 }
             }
             Message::UndoChangesConfirmed(..) => {}
             Message::RevealFolder(path) => {
+                self.menu = None;
                 if let Some(root) = &self.project
                     && path.starts_with(root)
                     && path.is_dir()
@@ -835,6 +909,7 @@ impl App {
                         }
                     }
                     self.tree.selected = Some(path);
+                    self.editor_focus = false;
                     self.sidebar = true;
                     self.sidebar_page = SidebarPage::Files;
                 }
@@ -1004,6 +1079,7 @@ impl App {
                 }
             }
             Message::Layout(layout) => {
+                self.editor_focus = false;
                 self.layout = layout;
                 self.menu = None;
                 if self.project.is_some() && !self.home {
@@ -1027,12 +1103,22 @@ impl App {
                 self.menu = None;
             }
             Message::Home => {
+                self.editor_focus = false;
                 self.home = true;
                 self.menu = None;
                 self.clone_form = None;
                 self.notice.clear();
             }
             Message::Escape => {
+                if self.editor_focus
+                    && self.menu.is_none()
+                    && self.find.is_none()
+                    && self.settings.page.is_none()
+                    && !self.compare
+                    && !self.shortcuts
+                {
+                    self.editor_focus = false;
+                }
                 self.menu = None;
                 self.runtime_rename = None;
                 self.settings.page = None;
@@ -1157,8 +1243,11 @@ impl App {
                     self.change_selection = None;
                     self.change_polling = false;
                     self.change_due = Instant::now();
+                    self.change_recheck = Instant::now();
+                    self.change_invalidated.clear();
                     self.change_error = None;
                     self.editor_terminal = false;
+                    self.editor_focus = false;
                     project::remember(&mut self.recents, &path);
                     self.new_entry = None;
                     self.project = Some(path);
@@ -1325,6 +1414,9 @@ impl App {
                 }
             }
             Message::OpenFile(path) => {
+                if self.menu == Some(Menu::EditorFiles) {
+                    self.menu = None;
+                }
                 let path = fs::canonicalize(&path)
                     .map(|real| PathBuf::from(runtime::display_path(&real)))
                     .unwrap_or(path);
@@ -1379,6 +1471,14 @@ impl App {
                 }
                 return self.update(Message::FileClosed(path, true));
             }
+            Message::EditorFocus => {
+                self.menu = None;
+                self.editor_focus = !self.editor_focus;
+            }
+            Message::CopyFilePath(path) => {
+                self.menu = None;
+                return iced::clipboard::write(runtime::display_path(&path));
+            }
             Message::FileClosed(path, confirmed) => {
                 if confirmed
                     && let Some(index) = self.documents.iter().position(|file| file.path == path)
@@ -1423,7 +1523,10 @@ impl App {
             Message::Problems => self.show_problems = !self.show_problems,
             Message::LintFile => {
                 self.menu = None;
-                if let (Some(file), Some(root)) = (self.active_file(), self.project.clone()) {
+                if let (Some(file), Some(root)) = (
+                    self.active_file().filter(|file| file.preview.is_none()),
+                    self.project.clone(),
+                ) {
                     let path = file.path.clone();
                     let source = file.content.text();
                     return Task::perform(
@@ -1518,6 +1621,9 @@ impl App {
             Message::ConfirmReload => {
                 self.menu = None;
                 if let Some(file) = self.active_file() {
+                    if file.preview.is_some() {
+                        return self.update(Message::RefreshPreview);
+                    }
                     if !file.dirty {
                         return self.update(Message::Reload);
                     }
@@ -1545,6 +1651,19 @@ impl App {
             Message::Tick | Message::Reload => {
                 let reload = matches!(msg, Message::Reload);
                 let mut checks = Vec::new();
+                let paths = if !reload {
+                    self.project.as_ref().map_or_else(Vec::new, |root| {
+                        let paths = self.tree.changes(root);
+                        self.change_invalidated.extend(
+                            paths
+                                .iter()
+                                .filter_map(|path| path.strip_prefix(root).ok().map(PathBuf::from)),
+                        );
+                        paths
+                    })
+                } else {
+                    Vec::new()
+                };
                 if self.sidebar_page == SidebarPage::Git
                     && !self.git_polling
                     && Instant::now() >= self.git_due
@@ -1567,17 +1686,31 @@ impl App {
                 {
                     self.change_polling = true;
                     let baseline = self.change_baseline.clone();
-                    let previous = self.change_snapshot.clone();
+                    let previous = if Instant::now() >= self.change_recheck {
+                        self.change_recheck = Instant::now() + Duration::from_secs(20);
+                        None
+                    } else {
+                        self.change_snapshot.clone()
+                    };
+                    let invalidated = std::mem::take(&mut self.change_invalidated);
+                    let buffers = self
+                        .documents
+                        .iter()
+                        .filter_map(|file| file.unsaved_change(&root))
+                        .collect();
                     let initial = baseline.is_none();
                     let generation = self.change_generation;
                     checks.push(Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                let snapshot = changes::scan(&root, previous.as_ref())?;
-                                Ok(changes::report(
+                                let snapshot =
+                                    changes::scan(&root, previous.as_ref(), &invalidated)?;
+                                let mut report = changes::report(
                                     baseline.as_ref().unwrap_or(&snapshot),
                                     snapshot.clone(),
-                                ))
+                                );
+                                report.include_buffers(buffers);
+                                Ok(report)
                             })
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()))
@@ -1586,6 +1719,9 @@ impl App {
                     ));
                 }
                 for file in &mut self.documents {
+                    if file.preview.is_some() {
+                        continue;
+                    }
                     let force = reload && self.active_document.as_ref() == Some(&file.path);
                     if force || (!file.refreshing && !reload && file.changed_on_disk()) {
                         file.refreshing = true;
@@ -1635,7 +1771,6 @@ impl App {
                     self.menu = None;
                 }
                 if !reload && let Some(root) = &self.project {
-                    let paths = self.tree.changes(root);
                     for path in paths.iter().filter(|path| path.is_file()) {
                         self.recent_changes.retain(|previous| previous != path);
                         self.recent_changes.push_front(path.clone());
@@ -1660,9 +1795,65 @@ impl App {
                 self.menu = None;
                 if let Some(file) = self.active_file_mut() {
                     self.notice = match file.save() {
-                        Ok(()) => "Saved.".into(),
+                        Ok(()) => {
+                            self.change_due = Instant::now();
+                            "Saved.".into()
+                        }
                         Err(error) => error,
                     };
+                } else if self
+                    .active_file()
+                    .is_some_and(|file| file.preview.is_some())
+                {
+                    self.notice = "This file is open as a read-only preview.".into();
+                }
+            }
+            Message::PreviewPage(next) => {
+                if let Some(file) = self
+                    .documents
+                    .iter_mut()
+                    .find(|file| self.active_document.as_ref() == Some(&file.path))
+                    && let Some((offset, text)) =
+                        file.preview.as_ref().and_then(|preview| preview.step(next))
+                {
+                    match preview::Preview::page(&file.path, offset, text) {
+                        Ok(preview) => {
+                            file.preview = Some(preview);
+                            self.notice.clear();
+                            return iced::widget::operation::scroll_to(
+                                "kestrel-preview",
+                                scrollable::AbsoluteOffset { x: 0., y: 0. },
+                            );
+                        }
+                        Err(error) => self.notice = error.to_string(),
+                    }
+                }
+            }
+            Message::RefreshPreview | Message::ToggleSvg => {
+                self.menu = None;
+                let toggle_svg = matches!(msg, Message::ToggleSvg);
+                if let Some(file) = self.documents.iter_mut().find(|file| {
+                    self.active_document.as_ref() == Some(&file.path)
+                        && (file.preview.is_some()
+                            || (toggle_svg
+                                && file
+                                    .path
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))))
+                }) {
+                    if file.dirty {
+                        self.notice = "Save the SVG before switching to its preview.".into();
+                        return Task::none();
+                    }
+                    let source =
+                        toggle_svg && matches!(file.preview, Some(preview::Preview::Svg(_)));
+                    match Document::open_mode(file.path.clone(), source) {
+                        Ok(reopened) => {
+                            *file = reopened;
+                            self.notice.clear();
+                        }
+                        Err(error) => self.notice = error.to_string(),
+                    }
                 }
             }
             Message::Launch(launch) => {
@@ -1807,6 +1998,17 @@ impl App {
         self.next_id += 1;
         let id = self.next_id;
         let mut settings = iced_term::settings::Settings::default();
+        settings.theme =
+            iced_term::settings::ThemeSettings::new(Box::new(iced_term::ColorPalette {
+                background: palette::hex(palette::BACKGROUND),
+                foreground: palette::hex(palette::TEXT),
+                black: palette::hex(palette::BACKGROUND),
+                bright_black: palette::hex(palette::MUTED),
+                blue: palette::hex(0x75b4ea),
+                bright_blue: palette::hex(palette::ACCENT),
+                dim_foreground: palette::hex(palette::MUTED),
+                ..Default::default()
+            }));
         settings.font.font_type = MONO;
         settings.font.size = 13.0;
         settings.backend = BackendSettings {
@@ -2050,7 +2252,7 @@ impl App {
             })
             .height(34)
             .width(Fill)
-            .style(|_| surface(0x1b1c20)),
+            .style(move |_| page_chrome(self.home)),
         )
         .on_press(Message::WindowAction(WindowAction::Drag))
         .on_double_click(Message::WindowAction(WindowAction::Maximize));
@@ -2066,10 +2268,19 @@ impl App {
                 container(text(&self.notice).size(12))
                     .padding([5, 12])
                     .width(Fill)
-                    .style(|_| surface(0x1b1c20)),
+                    .style(|_| chrome(palette::SIDEBAR)),
             );
         }
-        let frame = resize_frame(frame.into(), self.maximized);
+        let frame = resize_frame(frame.into(), self.maximized, self.home);
+        let frame: Element<'_, Message> = if self.home {
+            stack![frame]
+                .push_under(self.home_background())
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            frame
+        };
         if let Some((_, label)) = &self.runtime_rename {
             let valid = !label.trim().is_empty() && !label.chars().any(char::is_control);
             let backdrop = mouse_area(container(space::vertical()).width(Fill).height(Fill).style(
@@ -2097,13 +2308,13 @@ impl App {
             return stack![
                 frame,
                 backdrop,
-                container(opaque(
-                    container(form)
-                        .width(350)
-                        .padding(16)
-                        .style(|_| surface(0x23252a)
-                            .border(iced::border::rounded(10).color(color(0x3a3c46)).width(1)))
-                ))
+                container(opaque(container(form).width(350).padding(16).style(|_| {
+                    surface(palette::PANEL).border(
+                        iced::border::rounded(10)
+                            .color(color(palette::BORDER))
+                            .width(1),
+                    )
+                })))
                 .center(Fill)
             ]
             .into();
@@ -2178,7 +2389,7 @@ impl App {
                     container(content)
                         .padding(19)
                         .width(550)
-                        .style(|_| surface(0x23252a))
+                        .style(|_| surface(palette::PANEL))
                 ))
                 .center(Fill)
             ]
@@ -2215,6 +2426,13 @@ impl App {
                         (self.window_size.height - 150.).max(34. + inset),
                     ),
                 ),
+                Menu::EditorFiles | Menu::EditorPath => (
+                    (self.menu_origin.x - 180.).clamp(8., (self.window_size.width - 338.).max(8.)),
+                    (self.menu_origin.y + 16.).clamp(
+                        34. + inset,
+                        (self.window_size.height - 330.).max(34. + inset),
+                    ),
+                ),
             };
             let backdrop = mouse_area(container(space::vertical()).width(Fill).height(Fill))
                 .on_press(Message::DismissMenu)
@@ -2222,94 +2440,6 @@ impl App {
             return stack![frame, backdrop, pin(opaque(self.menu_view(menu))).x(x).y(y)].into();
         }
         frame
-    }
-
-    fn home_view(&self) -> Element<'_, Message> {
-        if let Some(form) = &self.clone_form {
-            let destination =
-                (!self.cloning && !form.url.trim().is_empty() && !form.name.trim().is_empty())
-                    .then_some(Message::CloneSubmit);
-            let clone = column![
-                text("Git clone").size(19),
-                text_input("Repository URL", &form.url)
-                    .on_input(Message::CloneUrl)
-                    .padding(8),
-                text_input("New folder name", &form.name)
-                    .on_input(Message::CloneName)
-                    .padding(8),
-                row![
-                    button("Cancel")
-                        .style(button::secondary)
-                        .on_press(Message::Home),
-                    button(if self.cloning {
-                        "Cloning…"
-                    } else {
-                        "Choose destination"
-                    })
-                    .on_press_maybe(destination),
-                ]
-                .spacing(8),
-            ]
-            .spacing(12)
-            .width(390);
-            return container(clone).center(Fill).into();
-        }
-        let actions = column![
-            home_action("open", "Open project", Message::OpenProject, true),
-            home_action("branch", "Git clone", Message::ShowClone, false),
-            home_action("trash", "Delete previous versions", Message::Cleanup, false),
-        ]
-        .spacing(13);
-        let mut history = column![].spacing(3).width(Fill);
-        for path in &self.recents {
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
-            let label = row![
-                icons::jetbrains(entry_icon(&name, true), 18),
-                column![
-                    text(name).size(14).wrapping(text::Wrapping::WordOrGlyph),
-                    text(runtime::display_path(path))
-                        .size(11)
-                        .color(color(0xa3aaba))
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(3)
-                .width(Fill),
-            ]
-            .spacing(10)
-            .align_y(iced::Center);
-            history = history.push(
-                button(label)
-                    .width(Fill)
-                    .padding([8, 10])
-                    .style(|_, status| control_style(status, false))
-                    .on_press(Message::Project(Some(path.clone()))),
-            );
-        }
-        if self.recents.is_empty() {
-            history = history.push(
-                text("Projects you open will appear here.")
-                    .size(13)
-                    .color(color(0xa3aaba)),
-            );
-        }
-        let start = column![
-            actions,
-            column![
-                text("Project history").size(17),
-                scrollable(history)
-                    .height(216)
-                    .width(Fill)
-                    .style(scrollbar_style),
-            ]
-            .spacing(7)
-            .width(510),
-        ]
-        .align_x(iced::Center)
-        .spacing(23);
-        container(start).padding(12).center(Fill).into()
     }
 
     fn activity_rail(&self) -> Element<'_, Message> {
@@ -2326,10 +2456,15 @@ impl App {
                                 matches!(status, button::Status::Hovered | button::Status::Pressed);
                             button::Style {
                                 background: (selected || hovered).then(|| {
-                                    color(if selected { 0x343544 } else { 0x292b33 }).into()
+                                    color(if selected {
+                                        palette::ACTIVE
+                                    } else {
+                                        palette::HOVER
+                                    })
+                                    .into()
                                 }),
                                 border: iced::border::rounded(8),
-                                text_color: color(0xe5e6f0),
+                                text_color: color(palette::TEXT),
                                 ..Default::default()
                             }
                         }),
@@ -2356,7 +2491,7 @@ impl App {
                     container(space::horizontal())
                         .width(24)
                         .height(1)
-                        .style(|_| surface(0x30323b)),
+                        .style(|_| surface(palette::DIVIDER)),
                 );
             }
             items = items.push(control(
@@ -2378,23 +2513,36 @@ impl App {
             .width(48)
             .height(Fill)
             .padding([7, 7])
-            .style(|_| surface(0x1b1c20))
+            .style(move |_| page_chrome(self.home))
             .into()
     }
 
     fn resize_handle(&self, target: ResizeTarget) -> Element<'_, Message> {
         let corner = matches!(target, ResizeTarget::Settings);
+        let split = matches!(target, ResizeTarget::Split { .. });
+        let split_dragging = split
+            && self
+                .resizing
+                .is_some_and(|(target, _, _)| matches!(target, ResizeTarget::Split { .. }));
         let moves_y = matches!(
             target,
             ResizeTarget::Split { vertical: true, .. } | ResizeTarget::Drawer { .. }
         );
         let line: Element<'_, Message> = if corner {
-            text("◢").size(12).color(color(0x7d8494)).into()
+            text("◢").size(12).color(color(palette::MUTED)).into()
         } else {
             container(space::horizontal())
                 .width(if moves_y { Fill } else { 1.into() })
                 .height(if moves_y { 1.into() } else { Fill })
-                .style(|_| surface(0x3a3e4a))
+                .style(move |_| {
+                    surface(if split_dragging {
+                        palette::ACCENT
+                    } else if split {
+                        palette::DIVIDER
+                    } else {
+                        palette::BORDER
+                    })
+                })
                 .into()
         };
         mouse_area(
@@ -2415,7 +2563,13 @@ impl App {
                 })
                 .align_x(iced::Center)
                 .align_y(iced::Center)
-                .style(|_| surface(0x1b1c20)),
+                .style(move |_| {
+                    chrome(if split {
+                        palette::BACKGROUND
+                    } else {
+                        palette::SIDEBAR
+                    })
+                }),
         )
         .interaction(if corner {
             iced::mouse::Interaction::ResizingDiagonallyDown
@@ -2429,6 +2583,9 @@ impl App {
     }
 
     fn workbench(&self) -> Element<'_, Message> {
+        if self.editor_focus {
+            return self.editor_pane();
+        }
         let panes = iced::widget::responsive(move |size| {
             let panes = match self.layout {
                 Layout::Split if size.width < 760. => row![
@@ -2472,13 +2629,13 @@ impl App {
                                     Message::EditorTerminal
                                 ),
                                 space::horizontal(),
-                                text("Ctrl+`").size(11).color(color(0x9399a5))
+                                text("Ctrl+`").size(11).color(color(palette::MUTED))
                             ]
                             .align_y(iced::Center),
                         )
                         .padding([3, 10])
                         .width(Fill)
-                        .style(|_| surface(0x1b1c20)),
+                        .style(|_| surface(palette::SIDEBAR)),
                     );
                     row![editor]
                 }
@@ -2514,7 +2671,7 @@ impl App {
             let selected = self.layout == mode;
             modes = modes.push(
                 iced::widget::tooltip(
-                    button(icon(glyph, 17))
+                    button(icons::toolbar(glyph, 17))
                         .padding(6)
                         .style(move |_, status| control_style(status, selected))
                         .on_press(Message::Layout(mode)),
@@ -2546,7 +2703,7 @@ impl App {
         .height(40)
         .padding([2, 12])
         .width(Fill)
-        .style(|_| surface(0x191a1e));
+        .style(|_| chrome(palette::SIDEBAR));
         let workspace = column![toolbar, panes].height(Fill).width(Fill);
         if self.sidebar && self.project.is_some() {
             row![
@@ -2564,73 +2721,6 @@ impl App {
 
     fn editor_pane(&self) -> Element<'_, Message> {
         column![self.editor_view()].height(Fill).width(Fill).into()
-    }
-
-    pub(crate) fn document_tabs(&self) -> Element<'_, Message> {
-        if self.documents.is_empty() {
-            return space::horizontal().height(0).into();
-        }
-        let tabs =
-            self.documents
-                .iter()
-                .fold(row![].spacing(5).align_y(iced::Center), |tabs, file| {
-                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
-                    // Truncate long file names so each tab stays compact with many open files
-                    let display_name: String = if name.chars().count() > 18 {
-                        format!("{}…", name.chars().take(17).collect::<String>())
-                    } else {
-                        name.to_string()
-                    };
-                    let active = self.active_document.as_ref() == Some(&file.path);
-                    let mut label = row![
-                        icons::jetbrains(entry_icon(&name, false), 14),
-                        text(display_name).size(12).color(color(if active {
-                            0xe5e8f3
-                        } else {
-                            0xb9bfce
-                        })),
-                    ]
-                    .spacing(7)
-                    .align_y(iced::Center);
-                    if file.dirty {
-                        label = label.push(text("•").size(11).color(color(0xedbf79)));
-                    }
-                    let open = button(container(label).height(26).align_y(iced::Center))
-                        .padding([0, 7])
-                        .on_press(Message::OpenFile(file.path.clone()))
-                        .style(|_, status| control_style(status, false));
-                    let close =
-                        button(container(icons::toolbar_tinted("close", 11, 0xa1a8b9)).center(20))
-                            .padding(0)
-                            .on_press(Message::CloseFile(file.path.clone()))
-                            .style(|_, status| control_style(status, false));
-                    tabs.push(
-                        container(row![open, close].align_y(iced::Center))
-                            .height(28)
-                            .align_y(iced::Center)
-                            .padding([0, 3])
-                            .style(move |_| {
-                                surface(if active { 0x303344 } else { 0x22242b }).border(
-                                    iced::border::rounded(7).width(1).color(color(if active {
-                                        0x555a7a
-                                    } else {
-                                        0x32353f
-                                    })),
-                                )
-                            }),
-                    )
-                });
-        container(scrollable(tabs).style(scrollbar_style).direction(
-            scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(5).scroller_width(4),
-            ),
-        ))
-        .padding([3, 10])
-        .height(38)
-        .align_y(iced::Center)
-        .width(Fill)
-        .style(|_| surface(0x18191d))
-        .into()
     }
 
     fn sidebar_view(&self) -> Element<'_, Message> {
@@ -2653,15 +2743,21 @@ impl App {
                 } else {
                     space::horizontal().width(12).into()
                 };
+                // Account for the tree inset, scroll gutter, chevron, and file icon first.
+                let name_room = (self.sidebar_width - 76.).max(0.);
+                let indent = (14. * depth.min(12) as f32).min((name_room - 84.).max(0.));
                 let content = row![
                     chevron,
                     icons::jetbrains(entry_icon(&entry.name, entry.directory), 16),
-                    text(&entry.name)
-                        .size(13)
+                    text(editor::compact_label(&entry.name, name_room - indent, 12.))
+                        .font(MONO)
+                        .size(12)
+                        .width(Fill)
                         .wrapping(iced::widget::text::Wrapping::None)
                 ]
                 .spacing(6)
-                .align_y(iced::Center);
+                .align_y(iced::Center)
+                .clip(true);
                 let selected = self.tree.selected.as_ref() == Some(&entry.path)
                     || self.active_document.as_ref() == Some(&entry.path);
                 let item = button(content)
@@ -2671,12 +2767,16 @@ impl App {
                     .on_press(action);
                 files = files.push(
                     mouse_area(
-                        container(item)
-                            .padding(iced::Padding {
-                                left: 14. * depth.min(12) as f32,
-                                ..Default::default()
-                            })
-                            .width(Fill),
+                        container(editor::editor_hint(
+                            item,
+                            runtime::display_path(&entry.path),
+                        ))
+                        .padding(iced::Padding {
+                            left: indent,
+                            ..Default::default()
+                        })
+                        .width(Fill)
+                        .clip(true),
                     )
                     .on_right_press(Message::EntryMenu(
                         entry.path.clone(),
@@ -2687,27 +2787,43 @@ impl App {
         }
         let mut explorer = column![
             row![
-                button(
-                    row![
-                        icons::jetbrains(if self.files_open { "down" } else { "chevron" }, 12),
-                        text(title.to_string())
-                            .size(12)
-                            .width(Fill)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                    ]
-                    .spacing(5)
-                    .align_y(iced::Center)
-                )
-                .padding([5, 4])
-                .width(Fill)
-                .style(|_, status| control_style(status, false))
-                .on_press(Message::ToggleFiles),
+                editor::editor_hint(
+                    button(
+                        container(
+                            row![
+                                icons::jetbrains(
+                                    if self.files_open { "down" } else { "chevron" },
+                                    12
+                                ),
+                                text(editor::compact_label(
+                                    &title,
+                                    self.sidebar_width - 120.,
+                                    12.
+                                ))
+                                .font(MONO)
+                                .size(12)
+                                .width(Fill)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                            ]
+                            .spacing(5)
+                            .align_y(iced::Center)
+                            .clip(true)
+                        )
+                        .clip(true)
+                    )
+                    .padding([5, 4])
+                    .width(Fill)
+                    .style(|_, status| control_style(status, false))
+                    .on_press(Message::ToggleFiles),
+                    runtime::display_path(project)
+                ),
                 sidebar_button("new-file", "New file", Message::NewEntry(false)),
                 sidebar_button("new-folder", "New folder", Message::NewEntry(true)),
                 sidebar_button("refresh", "Refresh files", Message::RefreshFiles)
             ]
             .spacing(1)
             .align_y(iced::Center)
+            .clip(true)
         ];
         if let Some((is_dir, _, value)) = &self.new_entry {
             explorer = explorer.push(
@@ -2742,7 +2858,7 @@ impl App {
             SidebarPage::Git => {
                 let mut content = column![
                     row![
-                        text("Git").size(15).color(color(0xe3e6ef)),
+                        text("Git").size(15).color(color(palette::TEXT)),
                         space::horizontal(),
                         sidebar_button("refresh", "Refresh Git status", Message::RefreshGit)
                     ]
@@ -2762,7 +2878,7 @@ impl App {
                         let mut branch_label = column![
                             text(compact_git_label(branch, columns, false))
                                 .size(13)
-                                .color(color(0xdde1ed))
+                                .color(color(palette::TEXT))
                         ]
                         .spacing(3)
                         .width(Fill);
@@ -2770,13 +2886,13 @@ impl App {
                             branch_label = branch_label.push(
                                 text(compact_git_label(upstream, columns, false))
                                     .size(11)
-                                    .color(color(0xa0a8bb)),
+                                    .color(color(palette::SECONDARY)),
                             );
                         }
                         content = content.push(
                             container(
                                 row![
-                                    icon("account_tree", 17).color(color(0xa8b5ee)),
+                                    icon("account_tree", 17).color(color(palette::ACCENT)),
                                     branch_label,
                                 ]
                                 .spacing(9)
@@ -2786,24 +2902,32 @@ impl App {
                             .width(Fill)
                             .clip(true)
                             .style(|_| {
-                                surface(0x23252d).border(
-                                    iced::border::rounded(8).width(1).color(color(0x303443)),
+                                surface(palette::PANEL).border(
+                                    iced::border::rounded(8)
+                                        .width(1)
+                                        .color(color(palette::DIVIDER)),
                                 )
                             }),
                         );
                         if status.files.is_empty() {
                             content = content.push(
                                 container(
-                                    text("Working tree clean").size(12).color(color(0xa0a7b4)),
+                                    text("Working tree clean")
+                                        .size(12)
+                                        .color(color(palette::SECONDARY)),
                                 )
                                 .padding([5, 9]),
                             );
                         } else {
                             content = content.push(
                                 row![
-                                    text("Changed files").size(12).color(color(0xc3cad9)),
+                                    text("Changed files")
+                                        .size(12)
+                                        .color(color(palette::SECONDARY)),
                                     space::horizontal(),
-                                    text(status.files.len()).size(11).color(color(0xa0a8bb)),
+                                    text(status.files.len())
+                                        .size(11)
+                                        .color(color(palette::SECONDARY)),
                                 ]
                                 .padding([0, 8])
                                 .align_y(iced::Center),
@@ -2821,7 +2945,7 @@ impl App {
                                     let mut labels = column![
                                         text(compact_git_label(&name, columns, false))
                                             .size(13)
-                                            .color(color(0xe4e7f0))
+                                            .color(color(palette::TEXT))
                                     ]
                                     .spacing(3)
                                     .width(Fill);
@@ -2837,7 +2961,7 @@ impl App {
                                                 true,
                                             ))
                                             .size(11)
-                                            .color(color(0xa0a8bb)),
+                                            .color(color(palette::SECONDARY)),
                                         );
                                     }
                                     let (ink, badge) = if file.status.contains('U') {
@@ -2893,11 +3017,14 @@ impl App {
                     Some(Err(error)) => {
                         content = content
                             .push(text("Git status unavailable").size(13))
-                            .push(text(error).size(12).color(color(0xa0a7b4)))
+                            .push(text(error).size(12).color(color(palette::SECONDARY)))
                     }
                     None => {
-                        content = content
-                            .push(text("Reading Git status…").size(12).color(color(0xa0a7b4)))
+                        content = content.push(
+                            text("Reading Git status…")
+                                .size(12)
+                                .color(color(palette::SECONDARY)),
+                        )
                     }
                 }
                 container(content).padding([10, 12]).height(Fill).into()
@@ -2932,39 +3059,16 @@ impl App {
                             "No changes since opening."
                         })
                         .size(12)
-                        .color(color(0xa0a7b4)),
+                        .color(color(palette::SECONDARY)),
                     );
                 }
-                let entries = self.changes.iter().fold(column![].spacing(3), |rows, c| {
-                    rows.push(
-                        button(
-                            row![
-                                icons::jetbrains(entry_icon(&c.path.to_string_lossy(), false), 16),
-                                text(c.path.to_string_lossy()).size(12).width(Fill),
-                                text(if c.binary {
-                                    "Binary".into()
-                                } else {
-                                    format!("+{}", c.added)
-                                })
-                                .size(11)
-                                .color(color(0x65ce99)),
-                                text(if c.binary {
-                                    String::new()
-                                } else {
-                                    format!("−{}", c.removed)
-                                })
-                                .size(11)
-                                .color(color(0xed7777))
-                            ]
-                            .spacing(6)
-                            .align_y(iced::Center),
-                        )
-                        .padding([7, 6])
-                        .width(Fill)
-                        .style(|_, status| control_style(status, false))
-                        .on_press(Message::ReviewChange(c.path.clone())),
-                    )
-                });
+                let entries = column(
+                    self.changes
+                        .iter()
+                        .map(|change| self.change_row(change, true)),
+                )
+                .spacing(2)
+                .width(Fill);
                 content = content.push(scrollable(entries).style(scrollbar_style).height(Fill));
                 container(content).padding([10, 12]).height(Fill).into()
             }
@@ -2972,7 +3076,7 @@ impl App {
         container(panel)
             .width(self.sidebar_width)
             .height(Fill)
-            .style(|_| surface(0x1c1d21))
+            .style(|_| chrome(palette::SIDEBAR))
             .into()
     }
 
@@ -3011,14 +3115,14 @@ impl App {
             rows = rows.push(
                 text("Scanning command paths and installed CLI packages…")
                     .size(12)
-                    .color(color(0x999fb0)),
+                    .color(color(palette::SECONDARY)),
             );
         }
         if self.discovered_agents.is_empty() && !self.scanning_agents {
             rows = rows.push(
                 text("No supported agent CLI found. Configure a custom command in Agent settings.")
                     .size(12)
-                    .color(color(0x999fb0)),
+                    .color(color(palette::SECONDARY)),
             );
         }
         for agent in &self.discovered_agents {
@@ -3032,13 +3136,13 @@ impl App {
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .font(MONO)
                     .size(12)
-                    .color(color(0xc1c5d3)),
+                    .color(color(palette::SECONDARY)),
                 text(agent.path.to_string_lossy())
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .font(MONO)
                     .size(11)
-                    .color(color(0x999fb0))
+                    .color(color(palette::SECONDARY))
             ]
             .spacing(4)
             .width(Fill);
@@ -3060,7 +3164,7 @@ impl App {
                 text("Each selection opens a new tab. Existing sessions keep running.")
                     .size(12)
                     .width(Fill)
-                    .color(color(0x999fb0)),
+                    .color(color(palette::SECONDARY)),
                 scrollable(rows)
                     .height(Fill)
                     .width(Fill)
@@ -3082,7 +3186,11 @@ impl App {
         .width(420)
         .height(420)
         .style(|_| {
-            surface(0x23252a).border(iced::border::rounded(10).color(color(0x383b46)).width(1))
+            surface(palette::PANEL).border(
+                iced::border::rounded(10)
+                    .color(color(palette::BORDER))
+                    .width(1),
+            )
         })
         .into()
     }
@@ -3102,7 +3210,7 @@ impl App {
                     format!("{ready} available")
                 })
                 .size(11)
-                .color(color(0x999fb0))
+                .color(color(palette::SECONDARY))
             ]
             .spacing(4)
             .width(Fill),
@@ -3113,7 +3221,7 @@ impl App {
             )
         ]
         .align_y(iced::Center);
-        let mut rows = column![text("Agents").size(12).color(color(0x999fb0))]
+        let mut rows = column![text("Agents").size(12).color(color(palette::SECONDARY))]
             .spacing(6)
             .width(Fill);
         for (id, name) in self.agent_launchers() {
@@ -3125,9 +3233,9 @@ impl App {
             } else if installed {
                 ("Available", 0x8dc4aa)
             } else if detected.is_none() {
-                ("Checking", 0x999fb0)
+                ("Checking", palette::SECONDARY)
             } else {
-                ("Not found", 0x999fb0)
+                ("Not found", palette::SECONDARY)
             };
             let can_install = self.settings.can_install(&id);
             let action = if installed {
@@ -3165,14 +3273,17 @@ impl App {
                 .padding([8, 8])
                 .width(Fill)
                 .style(|_| {
-                    surface(0x202228)
-                        .border(iced::border::rounded(8).color(color(0x2c2f38)).width(1))
+                    surface(palette::PANEL).border(
+                        iced::border::rounded(8)
+                            .color(color(palette::DIVIDER))
+                            .width(1),
+                    )
                 }),
             );
         }
         let mut sessions = column![
             row![
-                text("Sessions").size(12).color(color(0x999fb0)),
+                text("Sessions").size(12).color(color(palette::SECONDARY)),
                 space::horizontal(),
                 icon_button(
                     "plus",
@@ -3190,7 +3301,7 @@ impl App {
                 sessions = sessions.push(
                     text(&workspace.label)
                         .size(11)
-                        .color(color(0x999fb0))
+                        .color(color(palette::SECONDARY))
                         .width(Fill),
                 );
                 for tab in inventory
@@ -3206,7 +3317,7 @@ impl App {
                             text(&tab.label).size(12).width(Fill),
                             text(format!("{} panes · {}", tab.pane_count, tab.agent_status))
                                 .size(11)
-                                .color(color(0x999fb0))
+                                .color(color(palette::SECONDARY))
                                 .width(Fill)
                         ]
                         .spacing(4)
@@ -3240,7 +3351,7 @@ impl App {
                     "Open a Runtime to start a session"
                 })
                 .size(12)
-                .color(color(0x999fb0))
+                .color(color(palette::SECONDARY))
                 .width(Fill),
             );
         }
@@ -3249,12 +3360,12 @@ impl App {
             container(space::horizontal())
                 .height(1)
                 .width(Fill)
-                .style(|_| surface(0x2c2f38)),
+                .style(|_| surface(palette::DIVIDER)),
             sessions,
             icon_label("terminal", "Open Runtime", Message::Launch(Launch::Runtime)).width(Fill),
             text("Missing agents install only after confirmation")
                 .size(11)
-                .color(color(0x999fb0))
+                .color(color(palette::SECONDARY))
                 .width(Fill),
         ]
         .spacing(16)
@@ -3291,7 +3402,8 @@ impl App {
             .find(|session| Some(session.id) == self.active);
         let mut tabs = row![].align_y(iced::Center).spacing(4);
         for session in &self.terminals {
-            let mut tab = icon_label(
+            let selected = self.active == Some(session.id);
+            let tab = icon_label(
                 "terminal",
                 &format!(
                     "{}{}",
@@ -3299,10 +3411,8 @@ impl App {
                     if session.ended { " · stopped" } else { "" }
                 ),
                 Message::SelectTerminal(session.id),
-            );
-            if self.active == Some(session.id) {
-                tab = tab.style(button::secondary);
-            }
+            )
+            .style(move |_, status| control_style(status, selected));
             tabs = tabs.push(row![tab, quiet("×", Message::CloseTerminal(session.id))]);
         }
         let toolbar = row![
@@ -3327,7 +3437,7 @@ impl App {
             .color(color(if terminal.is_some_and(|session| !session.ended) {
                 0x63d6af
             } else {
-                0x999fb0
+                palette::SECONDARY
             })),
         ]
         .align_y(iced::Center);
@@ -3336,7 +3446,7 @@ impl App {
                 .height(40)
                 .padding([4, 8])
                 .width(Fill)
-                .style(|_| surface(0x1c1d21))
+                .style(|_| chrome(palette::SIDEBAR))
         ]
         .height(Fill);
         if let Some(session) = terminal {
@@ -3373,17 +3483,13 @@ impl App {
             let bar = iced::widget::vertical_slider(0..=history.max(1), offset, move |value| {
                 Message::TerminalScroll(id, value)
             })
-            .width(10)
+            .width(8)
             .height(Fill)
             .style(side_slider_style);
             let scrollbar: Element<'_, Message> = if history > 0 {
                 bar.into()
             } else {
-                container(space::vertical())
-                    .width(10)
-                    .height(Fill)
-                    .style(|_| surface(0x1c1e25))
-                    .into()
+                space::horizontal().width(8).into()
             };
             pane.push(
                 row![
@@ -3420,6 +3526,9 @@ impl App {
     fn menu_view(&self, menu: Menu) -> Element<'_, Message> {
         if menu == Menu::Agents {
             return self.agent_menu_view();
+        }
+        if matches!(menu, Menu::EditorFiles | Menu::EditorPath) {
+            return self.editor_menu(menu);
         }
         let mut actions = Vec::new();
         let mut add = |label: &str, action| actions.push((label.to_owned(), action));
@@ -3544,7 +3653,7 @@ impl App {
                     add("Close tab…", Message::RuntimeClose(tab.tab_id.clone()));
                 }
             }
-            Menu::Agents => {}
+            Menu::Agents | Menu::EditorFiles | Menu::EditorPath => {}
             Menu::Launch => {
                 add("PowerShell", Message::Launch(Launch::Shell));
                 add("Runtime", Message::Launch(Launch::Runtime));
@@ -3608,7 +3717,11 @@ impl App {
         container(items)
             .padding(6)
             .style(|_| {
-                surface(0x23252a).border(iced::border::rounded(10).color(color(0x3a3c46)).width(1))
+                surface(palette::PANEL).border(
+                    iced::border::rounded(10)
+                        .color(color(palette::BORDER))
+                        .width(1),
+                )
             })
             .into()
     }
@@ -3692,38 +3805,6 @@ fn menu_button(
         .style(move |_, status| control_style(status, selected))
 }
 
-fn home_action(
-    glyph: &'static str,
-    label: &'static str,
-    action: Message,
-    primary: bool,
-) -> button::Button<'static, Message> {
-    button(
-        row![icon(glyph, 20), text(label).size(15)]
-            .spacing(12)
-            .align_y(iced::Center),
-    )
-    .padding([12, 16])
-    .width(320)
-    .height(48)
-    .style(move |_, status| {
-        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let (background, border) = match (primary, hover) {
-            (true, true) => (0x43496e, 0x777eb2),
-            (true, false) => (0x343957, 0x525882),
-            (false, true) => (0x2c2e37, 0x535669),
-            (false, false) => (0x22242a, 0x383a45),
-        };
-        button::Style {
-            background: Some(color(background).into()),
-            border: iced::border::rounded(9).color(color(border)).width(1),
-            text_color: color(0xe8e9ef),
-            ..Default::default()
-        }
-    })
-    .on_press(action)
-}
-
 fn quiet<'a>(label: impl Into<String>, message: Message) -> button::Button<'a, Message> {
     button(text(label.into()).size(13))
         .padding([5, 8])
@@ -3734,16 +3815,22 @@ fn quiet<'a>(label: impl Into<String>, message: Message) -> button::Button<'a, M
 pub(crate) fn control_style(status: button::Status, selected: bool) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: (selected || hovered)
-            .then(|| color(if selected { 0x343544 } else { 0x2a2b33 }).into()),
+        background: (selected || hovered).then(|| {
+            color(if selected {
+                palette::ACTIVE
+            } else {
+                palette::HOVER
+            })
+            .into()
+        }),
         text_color: color(if matches!(status, button::Status::Disabled) {
-            0x777980
+            palette::MUTED
         } else {
-            0xd8dbe5
+            palette::TEXT
         }),
         border: iced::border::rounded(6)
             .width(if selected { 1 } else { 0 })
-            .color(color(0x45465a)),
+            .color(color(palette::BORDER)),
         ..Default::default()
     }
 }
@@ -3777,9 +3864,11 @@ fn icon_button<'a>(glyph: &str, label: &'static str, action: Message) -> Element
 }
 
 pub(crate) fn tooltip_style(_: &Theme) -> container::Style {
-    surface(0x292c34)
-        .color(color(0xe1e4ee))
-        .border(iced::border::rounded(6).color(color(0x454956)).width(1))
+    surface(palette::HOVER).color(color(palette::TEXT)).border(
+        iced::border::rounded(6)
+            .color(color(palette::BORDER))
+            .width(1),
+    )
 }
 
 fn window_control(
@@ -3831,7 +3920,7 @@ fn window_control(
             .on_press(Message::WindowAction(action))
             .style(|_, _| button::Style {
                 background: None,
-                text_color: color(0xd8dbe5),
+                text_color: color(palette::TEXT),
                 ..Default::default()
             }),
         text(match action {
@@ -3851,7 +3940,11 @@ fn window_control(
     .into()
 }
 
-fn resize_frame<'a>(content: Element<'a, Message>, maximized: bool) -> Element<'a, Message> {
+fn resize_frame<'a>(
+    content: Element<'a, Message>,
+    maximized: bool,
+    home: bool,
+) -> Element<'a, Message> {
     use iced::{mouse::Interaction as I, window::Direction as D};
     if maximized {
         return content;
@@ -3878,7 +3971,13 @@ fn resize_frame<'a>(content: Element<'a, Message>, maximized: bool) -> Element<'
         edge(D::SouthEast, I::ResizingDiagonallyDown, 12.into(), 5.into())
     ];
     container(column![top, middle, bottom].height(Fill))
-        .style(|_| surface(0x1b1c20))
+        .style(move |_| {
+            if home {
+                container::Style::default()
+            } else {
+                surface(palette::BACKGROUND)
+            }
+        })
         .into()
 }
 
@@ -3899,8 +3998,8 @@ fn compact_git_label(label: &str, columns: usize, keep_tail: bool) -> String {
 
 fn sidebar_button<'a>(glyph: &str, label: &'static str, action: Message) -> Element<'a, Message> {
     iced::widget::tooltip(
-        button(icons::jetbrains(glyph, 15))
-            .padding(5)
+        button(icons::toolbar(glyph, 17))
+            .padding(4)
             .style(|_, status| control_style(status, false))
             .on_press(action),
         text(label).size(12),
@@ -3931,16 +4030,19 @@ fn side_slider_style(
     status: iced::widget::slider::Status,
 ) -> iced::widget::slider::Style {
     let mut style = iced::widget::slider::default(theme, status);
-    style.rail.width = 8.;
-    style.rail.backgrounds = (color(0x1c1e25).into(), color(0x1c1e25).into());
+    style.rail.width = 2.;
+    style.rail.backgrounds = (
+        color(palette::DIVIDER).into(),
+        color(palette::DIVIDER).into(),
+    );
     style.handle.shape = iced::widget::slider::HandleShape::Rectangle {
         width: 24,
         border_radius: 3.into(),
     };
     style.handle.background = color(if matches!(status, iced::widget::slider::Status::Active) {
-        0x555d6f
+        palette::SCROLL_THUMB
     } else {
-        0x7b8294
+        palette::MUTED
     })
     .into();
     style.handle.border_width = 0.;
@@ -3951,11 +4053,16 @@ fn scrollbar_style(theme: &Theme, status: scrollable::Status) -> scrollable::Sty
     let mut style = scrollable::default(theme, status);
     let active = !matches!(status, scrollable::Status::Active { .. });
     for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
-        rail.background = Some(color(0x1c1e25).into());
-        rail.scroller.background = color(if active { 0x7b8294 } else { 0x555d6f }).into();
+        rail.background = Some(color(palette::FIELD).into());
+        rail.scroller.background = color(if active {
+            palette::MUTED
+        } else {
+            palette::SCROLL_THUMB
+        })
+        .into();
         rail.scroller.border = iced::border::rounded(3);
     }
-    style.gap = Some(color(0x1c1e25).into());
+    style.gap = Some(color(palette::FIELD).into());
     style
 }
 
@@ -3967,13 +4074,25 @@ fn surface(rgb: u32) -> container::Style {
     container::Style::default().background(color(rgb))
 }
 
+fn page_chrome(home: bool) -> container::Style {
+    if home {
+        container::Style::default().background(color(palette::SIDEBAR).scale_alpha(0.06))
+    } else {
+        chrome(palette::SIDEBAR)
+    }
+}
+
+fn chrome(rgb: u32) -> container::Style {
+    container::Style::default().background(color(rgb).scale_alpha(0.58))
+}
+
 fn theme(_: &App) -> Theme {
     Theme::custom(
         "Kestrel",
         iced::theme::Palette {
-            background: color(0x151619),
-            text: color(0xd8dfed),
-            primary: color(0x727dc9),
+            background: color(palette::BACKGROUND),
+            text: color(palette::TEXT),
+            primary: color(palette::ACTIVE),
             success: color(0x76b894),
             warning: color(0xe0b970),
             danger: color(0xdc727e),

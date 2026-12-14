@@ -1,3 +1,4 @@
+use crate::palette;
 use crate::{Element, Message, agents, color, quiet, runtime, surface};
 use iced::widget::{
     button, column, container, row, scrollable, space, text, text_editor, text_input,
@@ -434,7 +435,7 @@ impl Settings {
             .height(size.height)
             .clip(true)
             .padding(22)
-            .style(|_| panel_style(0x1c1d21))
+            .style(|_| panel_style(palette::SIDEBAR))
             .into()
     }
 
@@ -504,7 +505,7 @@ impl Settings {
         )
         .width(Fill)
         .padding(14)
-        .style(|_| panel_style(0x181a20));
+        .style(|_| panel_style(palette::FIELD));
 
         if wide {
             row![container(sidebar).width(175), form]
@@ -581,11 +582,11 @@ impl Settings {
             container(model)
                 .width(Fill)
                 .padding(14)
-                .style(|_| panel_style(0x181a20)),
+                .style(|_| panel_style(palette::FIELD)),
             container(mcp)
                 .width(Fill)
                 .padding(14)
-                .style(|_| panel_style(0x181a20)),
+                .style(|_| panel_style(palette::FIELD)),
         ]
         .spacing(12)
         .width(Fill)
@@ -636,7 +637,9 @@ fn primary<'a>(name: &'static str, action: Action) -> button::Button<'a, Message
 
 fn panel_style(background: u32) -> container::Style {
     container::Style {
-        border: iced::border::rounded(8).width(1).color(color(0x343741)),
+        border: iced::border::rounded(8)
+            .width(1)
+            .color(color(palette::BORDER)),
         ..surface(background)
     }
 }

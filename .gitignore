@@ -58,3 +58,7 @@ tsconfig.json
 public/
 
 # Bundled Zig toolchain — downloaded on-demand by build.rs, not committed
+
+# Local application run output
+/run-stdout.txt
+/run-stderr.txt

@@ -1,5 +1,7 @@
+use crate::palette;
+use crate::preview::{EDIT_LIMIT, Preview};
 use crate::{
-    App, Element, Fill, MONO, Message, ResizeTarget, Task, color, diagnostics, quiet, surface,
+    App, Element, Fill, MONO, Menu, Message, ResizeTarget, Task, color, diagnostics, quiet, surface,
 };
 use iced::advanced::text::highlighter::{Format, Highlighter};
 use iced::widget::{
@@ -15,9 +17,139 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const EDITOR_LINE: f32 = 19.0;
+const TAB_HEIGHT: f32 = 37.0;
+const HEADER_HEIGHT: f32 = 34.0;
+const ACTION_WIDTH: f32 = 28.0;
+const FOCUS_BUTTON_MIN_WIDTH: f32 = 195.0;
+
+pub(super) fn compact_label(label: &str, width: f32, font: f32) -> String {
+    // Cascadia Mono uses a 0.6 em advance. Leave a little space at the edge.
+    let columns = (width.max(0.) / (font * 0.62)).floor() as usize;
+    if label.width() <= columns {
+        return label.to_owned();
+    }
+    if columns < 2 {
+        return if columns == 1 {
+            "…".into()
+        } else {
+            String::new()
+        };
+    }
+    let suffix_budget = ((columns - 1) / 2).min(12);
+    let mut suffix_width = 0;
+    let mut suffix_start = label.len();
+    for (index, grapheme) in label.grapheme_indices(true).rev() {
+        suffix_width += grapheme.width();
+        if suffix_width > suffix_budget {
+            suffix_width -= grapheme.width();
+            break;
+        }
+        suffix_start = index;
+    }
+    let mut prefix_width = 0;
+    let mut prefix_end = 0;
+    for (index, grapheme) in label[..suffix_start].grapheme_indices(true) {
+        prefix_width += grapheme.width();
+        if prefix_width + suffix_width + 1 > columns {
+            break;
+        }
+        prefix_end = index + grapheme.len();
+    }
+    format!("{}…{}", &label[..prefix_end], &label[suffix_start..])
+}
+
+fn tab_layout(count: usize, active: usize, width: f32) -> (Range<usize>, f32) {
+    const MIN_TAB: f32 = 130.;
+    const MAX_TAB: f32 = 192.;
+    const GAP: f32 = 3.;
+    if count == 0 {
+        return (0..0, 0.);
+    }
+    let room = (width - 16. - (ACTION_WIDTH + 2. * GAP)).max(0.);
+    let slots = |room: f32| (((room + GAP) / (MIN_TAB + GAP)) as usize).max(1);
+    let room = if count > slots(room) && width >= FOCUS_BUTTON_MIN_WIDTH {
+        (room - ACTION_WIDTH - GAP).max(0.)
+    } else {
+        room
+    };
+    let visible = count.min(slots(room));
+    let first = active
+        .min(count - 1)
+        .saturating_sub(visible / 2)
+        .min(count - visible);
+    let tab_width = ((room - (visible - 1) as f32 * GAP) / visible as f32).clamp(1., MAX_TAB);
+    (first..first + visible, tab_width)
+}
+
+fn path_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(super) fn editor_hint<'a>(
+    content: impl Into<Element<'a, Message>>,
+    hint: String,
+) -> Element<'a, Message> {
+    iced::widget::tooltip(
+        content,
+        container(
+            text(hint)
+                .size(11)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .max_width(430),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(5)
+    .padding(7)
+    .delay(Duration::from_millis(400))
+    .snap_within_viewport(true)
+    .style(crate::tooltip_style)
+    .into()
+}
+
+fn editor_scrollbar_style(theme: &iced::Theme, status: scrollable::Status) -> scrollable::Style {
+    let mut style = crate::scrollbar_style(theme, status);
+    style.gap = None;
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+    }
+    style
+}
+
+struct EditorTool {
+    icon: &'static str,
+    tint: u32,
+    hint: String,
+    action: Option<Message>,
+}
+
+impl EditorTool {
+    fn new(icon: &'static str, tint: u32, hint: &'static str, action: Message) -> Self {
+        Self {
+            icon,
+            tint,
+            hint: hint.into(),
+            action: Some(action),
+        }
+    }
+
+    fn view(&self) -> Element<'static, Message> {
+        toolbar_action(self.icon, self.tint, self.hint.clone(), self.action.clone())
+    }
+}
+
+fn editor_sized(text: &str) -> bool {
+    text.lines()
+        .enumerate()
+        .all(|(index, line)| index < 160_000 && line.len() <= 16_384)
+}
 
 #[derive(Clone, PartialEq)]
 struct HighlightSettings {
@@ -142,6 +274,7 @@ pub(crate) struct Document {
     pub(crate) refreshing: bool,
     pub(crate) read_version: u64,
     pub(crate) path: PathBuf,
+    pub(crate) preview: Option<Preview>,
     pub(crate) debug_stop: Option<usize>,
     max_columns: usize,
     disk: String,
@@ -161,38 +294,68 @@ pub(crate) struct Document {
 }
 
 impl Document {
+    pub(crate) fn unsaved_change(&self, root: &Path) -> Option<(PathBuf, String, String)> {
+        if !self.dirty {
+            return None;
+        }
+        let relative = self.path.strip_prefix(root).ok()?;
+        Some((relative.to_owned(), self.disk.clone(), self.content.text()))
+    }
+
     pub(crate) fn read(path: &Path) -> std::io::Result<String> {
         use std::io::Read;
         let mut bytes = Vec::new();
         fs::File::open(path)?
-            .take(FILE_LIMIT + 1)
+            .take(EDIT_LIMIT + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > FILE_LIMIT || bytes.contains(&0) {
+        if bytes.len() as u64 > EDIT_LIMIT || bytes.contains(&0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Choose a text file smaller than 2 MB.",
+                "The file exceeds the text editor limit or contains binary data.",
             ));
         }
-        String::from_utf8(bytes).map_err(std::io::Error::other)
+        String::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
 
     pub(crate) fn open(path: PathBuf) -> std::io::Result<Self> {
-        let disk = Self::read(&path)?;
+        Self::open_mode(path, false)
+    }
+
+    pub(crate) fn open_mode(path: PathBuf, source: bool) -> std::io::Result<Self> {
+        let initial = if source { None } else { Preview::open(&path)? };
+        let (disk, preview) = match initial {
+            Some(preview) => (String::new(), Some(preview)),
+            None => match Self::read(&path) {
+                Ok(text) if editor_sized(&text) => (text, None),
+                Ok(_) => (String::new(), Some(Preview::page(&path, 0, true)?)),
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::InvalidData) => {
+                    (String::new(), Some(Preview::page(&path, 0, false)?))
+                }
+                Err(error) => return Err(error),
+            },
+        };
         let watch_changed = Arc::new(AtomicBool::new(false));
         let changed = watch_changed.clone();
         let watched_path = path.clone();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.as_ref().map_or(true, |event| {
-                event.need_rescan() || event.paths.iter().any(|path| path == &watched_path)
-            }) {
-                changed.store(true, Ordering::Release);
-            }
-        })
-        .and_then(|mut watcher| {
-            watcher.watch(path.parent().unwrap(), RecursiveMode::NonRecursive)?;
-            Ok(watcher)
-        })
-        .ok();
+        let watcher = if preview.is_none() {
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.as_ref().map_or(true, |event| {
+                    event.need_rescan() || event.paths.iter().any(|path| path == &watched_path)
+                }) {
+                    changed.store(true, Ordering::Release);
+                }
+            })
+            .and_then(|mut watcher| {
+                if let Some(parent) = path.parent() {
+                    watcher.watch(parent, RecursiveMode::NonRecursive)?;
+                }
+                Ok(watcher)
+            })
+            .ok()
+        } else {
+            None
+        };
         let content = text_editor::Content::with_text(&disk);
         let max_columns = max_columns(&disk);
         Ok(Self {
@@ -204,6 +367,8 @@ impl Document {
             read_version: 0,
             watch_changed,
             path,
+            check_at: preview.is_none().then(Instant::now),
+            preview,
             debug_stop: None,
             max_columns,
             disk,
@@ -217,7 +382,6 @@ impl Document {
             redo: VecDeque::new(),
             checks: Vec::new(),
             lint: Vec::new(),
-            check_at: Some(Instant::now()),
             watcher,
         })
     }
@@ -251,6 +415,11 @@ impl Document {
             self.external = Some(current);
             return Ok(false);
         }
+        if !editor_sized(&current) {
+            return Err(std::io::Error::other(
+                "The file now exceeds the editor's line limits. Reopen it in the large-file viewer.",
+            ));
+        }
         let cursor = self.content.cursor();
         self.content = text_editor::Content::with_text(&current);
         self.jump(cursor.position.line, cursor.position.column);
@@ -278,6 +447,9 @@ impl Document {
             return Ok(());
         }
         let content = self.content.text();
+        if content.len() as u64 > EDIT_LIMIT {
+            return Err("Text edits must stay within 8 MiB.".into());
+        }
         if let Err(error) = crate::file_safety::change(
             &self.path,
             Some(self.disk.as_bytes()),
@@ -303,7 +475,7 @@ impl Document {
     fn remember(history: &mut VecDeque<EditorSnapshot>, change: EditorSnapshot) {
         history.push_back(change);
         let mut bytes = history.iter().map(|item| item.text.len()).sum::<usize>();
-        while history.len() > 1 && (history.len() > 80 || bytes > 4 * FILE_LIMIT as usize) {
+        while history.len() > 1 && (history.len() > 80 || bytes > 2 * EDIT_LIMIT as usize) {
             if let Some(old) = history.pop_front() {
                 bytes -= old.text.len();
             }
@@ -551,182 +723,560 @@ impl App {
         Task::none()
     }
 
-    fn file_breadcrumbs(&self, path: &Path) -> Element<'_, Message> {
+    fn file_breadcrumbs(&self, path: &Path, width: f32) -> Element<'_, Message> {
+        let root = self.project.as_deref().or_else(|| path.parent());
+        let parent = path.parent().filter(|parent| Some(*parent) != root);
+        let name = path_label(path);
+        let preferred_file_width = (name.width() as f32 * 7.44 + 29.).clamp(96., 210.);
+        let segment_limit = (width * 0.19).clamp(76., 220.);
+        let segment_width = |folder: &Path| {
+            (path_label(folder).width() as f32 * 7.44 + 12.).clamp(28., segment_limit)
+        };
+        let parent =
+            parent.filter(|folder| width >= preferred_file_width + segment_width(folder) + 17.);
+        let parent_space = parent.map_or(0., |folder| segment_width(folder) + 17.);
+        let root = root.filter(|folder| {
+            width >= preferred_file_width + parent_space + segment_width(folder) + 17.
+        });
         let mut trail = row![].spacing(3).align_y(iced::Center);
-        let root = self
-            .project
-            .as_deref()
-            .unwrap_or_else(|| path.parent().unwrap_or(Path::new("")));
-        let project_name = root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        trail = trail.push(
-            iced::widget::button(text(project_name).size(11).color(color(0x999fb0)))
-                .padding([2, 3])
-                .style(|_, status| crate::control_style(status, false))
-                .on_press(Message::RevealFolder(root.to_owned())),
+        let mut remaining = width;
+        for folder in [root, parent].into_iter().flatten() {
+            let label = path_label(folder);
+            let segment_width = segment_width(folder);
+            trail = trail
+                .push(editor_hint(
+                    button(
+                        text(compact_label(&label, segment_width - 12., 12.))
+                            .font(MONO)
+                            .size(12),
+                    )
+                    .padding([3, 5])
+                    .width(segment_width)
+                    .style(|_, status| crate::control_style(status, false))
+                    .on_press(Message::RevealFolder(folder.to_owned())),
+                    crate::runtime::display_path(folder),
+                ))
+                .push(crate::icon("chevron", 11));
+            remaining -= segment_width + 17.;
+        }
+        let mut file = row![].spacing(5).align_y(iced::Center);
+        let show_icon = remaining >= 29.;
+        if show_icon {
+            file = file.push(crate::icons::jetbrains(crate::entry_icon(&name, false), 14));
+        }
+        file = file.push(
+            text(compact_label(
+                &name,
+                remaining - if show_icon { 29. } else { 10. },
+                12.,
+            ))
+            .font(MONO)
+            .size(12)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(color(palette::TEXT)),
         );
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let parts: Vec<_> = relative.components().collect();
-        let mut folder = root.to_owned();
-        for (index, part) in parts.iter().enumerate() {
-            trail = trail.push(crate::icon("chevron", 11));
-            let label = part.as_os_str().to_string_lossy().to_string();
-            if index + 1 == parts.len() {
-                trail = trail
-                    .push(crate::icons::jetbrains(
-                        crate::entry_icon(&label, false),
-                        13,
+        trail = trail.push(editor_hint(
+            button(container(file).clip(true))
+                .padding([3, 5])
+                .width(Fill)
+                .style(|_, status| crate::control_style(status, false))
+                .on_press(Message::Menu(Menu::EditorPath)),
+            crate::runtime::display_path(path),
+        ));
+        container(trail.width(Fill).clip(true))
+            .width(iced::Length::Fill)
+            .height(HEADER_HEIGHT)
+            .align_y(iced::Center)
+            .clip(true)
+            .into()
+    }
+
+    fn document_tabs(&self) -> Element<'_, Message> {
+        iced::widget::responsive(move |size| {
+            let active = self
+                .documents
+                .iter()
+                .position(|file| Some(&file.path) == self.active_document.as_ref())
+                .unwrap_or_default();
+            let (visible, width) = tab_layout(self.documents.len(), active, size.width);
+            let overflow = visible.len() < self.documents.len();
+            let mut tabs = row![].spacing(3).align_y(iced::Center);
+            for index in visible {
+                let file = &self.documents[index];
+                let selected = index == active;
+                let name = path_label(&file.path);
+                let mut label = row![].spacing(6).align_y(iced::Center);
+                let show_icon = width >= 54.;
+                if show_icon {
+                    label =
+                        label.push(crate::icons::jetbrains(crate::entry_icon(&name, false), 14));
+                }
+                label = label.push(
+                    text(compact_label(
+                        &name,
+                        width - if show_icon { 57. } else { 36. },
+                        12.,
                     ))
-                    .push(text(label).size(11).color(color(0xc6cad5)));
-            } else {
-                folder.push(part.as_os_str());
-                trail = trail.push(
-                    iced::widget::button(text(label).size(11).color(color(0x999fb0)))
-                        .padding([2, 3])
+                    .font(MONO)
+                    .size(12)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(color(if selected {
+                        palette::TEXT
+                    } else {
+                        palette::SECONDARY
+                    })),
+                );
+                let open = editor_hint(
+                    button(container(label).width(Fill).clip(true))
+                        .padding([4, 5])
+                        .width(Fill)
                         .style(|_, status| crate::control_style(status, false))
-                        .on_press(Message::RevealFolder(folder.clone())),
+                        .on_press(Message::OpenFile(file.path.clone())),
+                    crate::runtime::display_path(&file.path),
+                );
+                let close = if file.dirty {
+                    text("●").size(9).color(color(0xedbf79)).into()
+                } else {
+                    crate::icons::toolbar_tinted("close", 11, palette::SECONDARY)
+                };
+                let close = editor_hint(
+                    button(container(close).center(22))
+                        .padding(0)
+                        .style(|_, status| crate::control_style(status, false))
+                        .on_press(Message::CloseFile(file.path.clone())),
+                    if file.dirty {
+                        "Close file with unsaved changes"
+                    } else {
+                        "Close file"
+                    }
+                    .into(),
+                );
+                tabs = tabs.push(
+                    container(row![open, close].align_y(iced::Center).clip(true))
+                        .width(width)
+                        .height(29)
+                        .align_y(iced::Center)
+                        .padding([0, 2])
+                        .clip(true)
+                        .style(move |_| {
+                            surface(if selected {
+                                palette::ACTIVE
+                            } else {
+                                palette::FIELD
+                            })
+                            .border(
+                                iced::border::rounded(5)
+                                    .width(if selected { 1 } else { 0 })
+                                    .color(color(palette::BORDER)),
+                            )
+                        }),
                 );
             }
-        }
-        container(scrollable(trail).style(crate::scrollbar_style).direction(
-            scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(7).scroller_width(6),
-            ),
-        ))
-        .height(28)
-        .padding([2, 8])
-        .width(Fill)
-        .style(|_| surface(0x18191d))
+            tabs = tabs.push(space::horizontal());
+            if overflow {
+                tabs = tabs.push(editor_hint(
+                    button(container(crate::icon("expand_more", 17)).center(ACTION_WIDTH))
+                        .padding(0)
+                        .style(|_, status| crate::control_style(status, false))
+                        .on_press(Message::Menu(Menu::EditorFiles)),
+                    format!("Open files ({})", self.documents.len()),
+                ));
+            }
+            if !overflow || size.width >= FOCUS_BUTTON_MIN_WIDTH {
+                tabs = tabs.push(editor_hint(
+                    button(
+                        container(crate::icon(
+                            if self.editor_focus {
+                                "fullscreen_exit"
+                            } else {
+                                "fullscreen"
+                            },
+                            17,
+                        ))
+                        .center(ACTION_WIDTH),
+                    )
+                    .padding(0)
+                    .style(|_, status| crate::control_style(status, false))
+                    .on_press(Message::EditorFocus),
+                    if self.editor_focus {
+                        "Restore workspace · Esc"
+                    } else {
+                        "Focus editor"
+                    }
+                    .into(),
+                ));
+            }
+            container(tabs.width(Fill).clip(true))
+                .padding([3, 8])
+                .height(TAB_HEIGHT)
+                .width(Fill)
+                .align_y(iced::Center)
+                .style(|_| crate::chrome(palette::FIELD))
+                .into()
+        })
+        .height(TAB_HEIGHT)
         .into()
     }
 
-    pub(crate) fn editor_view(&self) -> Element<'_, Message> {
-        let Some(file) = self.active_file() else {
-            return container(
-                text("Open a file from the sidebar")
-                    .size(13)
-                    .color(color(0xa0a7b4)),
-            )
-            .center(Fill)
-            .style(|_| surface(0x18191d))
-            .into();
-        };
-        let heading = row![
-            crate::icons::toolbar_tinted("code", 16, 0x9daff4),
-            text("Code Editor").size(13),
-            space::horizontal(),
-        ]
-        .spacing(8)
-        .align_y(iced::Center);
-        let has_debug_stop = file.debug_stop.is_some();
+    fn editor_tools(&self, file: &Document) -> Vec<EditorTool> {
+        if let Some(preview) = &file.preview {
+            let mut tools = Vec::new();
+            if matches!(preview, Preview::Svg(_)) {
+                tools.push(EditorTool::new(
+                    "code",
+                    palette::SECONDARY,
+                    "Edit SVG source",
+                    Message::ToggleSvg,
+                ));
+            }
+            tools.push(EditorTool::new(
+                "autorenew",
+                palette::MUTED,
+                "Refresh preview",
+                Message::RefreshPreview,
+            ));
+            return tools;
+        }
         let cursor = file.content.cursor();
         let has_selection = cursor
             .selection
             .is_some_and(|start| start != cursor.position);
         let terminal_ready = self.terminal_paste_target().is_some();
-        let can_send = has_selection && terminal_ready;
-        let can_debug = has_debug_stop && terminal_ready;
-        let divider = || {
-            container(space::vertical())
-                .width(1)
-                .height(17)
-                .style(|_| surface(0x383b47))
-        };
-        let toolbar = row![
-            row![
-                toolbar_action(
-                    if has_debug_stop {
-                        "breakpoint-active"
-                    } else {
-                        "breakpoint"
-                    },
-                    if has_debug_stop { 0xf28e8d } else { 0xe9b970 },
-                    file.debug_stop
-                        .map_or("Set debug stop · F9".into(), |line| format!(
-                            "Clear debug stop at line {} · F9",
-                            line + 1
-                        )),
-                    Some(Message::DebugStop(usize::MAX)),
+        let stop = file.debug_stop;
+        let can_send = terminal_ready && has_selection;
+        let can_debug = terminal_ready && stop.is_some();
+        let mut tools = vec![
+            EditorTool {
+                icon: if stop.is_some() {
+                    "breakpoint-active"
+                } else {
+                    "breakpoint"
+                },
+                tint: if stop.is_some() { 0xf28e8d } else { 0xe9b970 },
+                hint: stop.map_or_else(
+                    || "Set debug stop · F9".into(),
+                    |line| format!("Clear debug stop at line {} · F9", line + 1),
                 ),
-                toolbar_action(
-                    "send",
-                    if can_debug { 0xc1abff } else { 0x8b7bac },
-                    if !has_debug_stop {
-                        "Set a debug stop first · F9".to_owned()
-                    } else if !terminal_ready {
-                        "Open a terminal to send debug code".to_owned()
-                    } else {
-                        format!(
-                            "Paste code through line {} into the active terminal",
-                            file.debug_stop.unwrap_or_default() + 1
-                        )
-                    },
-                    can_debug.then_some(Message::SendDebug),
-                ),
-                toolbar_action(
-                    "send-selection",
-                    if can_send { 0x76d9cf } else { 0x649f9a },
-                    if !has_selection {
-                        "Select code to send · Ctrl+Alt+H"
-                    } else if !terminal_ready {
-                        "Open a terminal to send selection · Ctrl+Alt+H"
-                    } else {
-                        "Send selection to active terminal · Ctrl+Alt+H"
-                    },
-                    can_send.then_some(Message::SendSelection),
-                ),
-            ]
-            .spacing(2)
-            .align_y(iced::Center),
-            divider(),
-            row![
-                toolbar_action(
-                    "search",
-                    0xb8c3db,
-                    "Find in file · Ctrl+F",
-                    Some(Message::Editor(EditorCommand::Find)),
-                ),
-                toolbar_action("save", 0x8db8f9, "Save · Ctrl+S", Some(Message::Save)),
-                toolbar_action(
-                    "autorenew",
-                    0x8bd7a3,
-                    "Hot reload · Ctrl+F5",
-                    Some(Message::HotReload)
-                ),
-            ]
-            .spacing(2)
-            .align_y(iced::Center),
-        ]
-        .spacing(7)
-        .align_y(iced::Center);
-        let mut pane = column![
-            container(heading)
-                .height(30)
-                .align_y(iced::Center)
-                .padding([2, 10])
+                action: Some(Message::DebugStop(usize::MAX)),
+            },
+            EditorTool {
+                icon: "send",
+                tint: if can_debug { 0xc1abff } else { 0x8b7bac },
+                hint: match (stop, terminal_ready) {
+                    (Some(line), true) => {
+                        format!("Send code through line {} to the active terminal", line + 1)
+                    }
+                    (Some(_), false) => "Open a terminal to send debug code".into(),
+                    (None, _) => "Set a debug stop first · F9".into(),
+                },
+                action: can_debug.then_some(Message::SendDebug),
+            },
+            EditorTool {
+                icon: "send-selection",
+                tint: if can_send { 0x76d9cf } else { 0x649f9a },
+                hint: if !has_selection {
+                    "Select code to send · Ctrl+Alt+H"
+                } else if !terminal_ready {
+                    "Open a terminal to send selection · Ctrl+Alt+H"
+                } else {
+                    "Send selection to the active terminal · Ctrl+Alt+H"
+                }
+                .into(),
+                action: can_send.then_some(Message::SendSelection),
+            },
+            EditorTool::new(
+                "search",
+                palette::SECONDARY,
+                "Find in file · Ctrl+F",
+                Message::Editor(EditorCommand::Find),
+            ),
+            EditorTool::new("save", palette::ACCENT, "Save · Ctrl+S", Message::Save),
+            EditorTool::new(
+                "autorenew",
+                0x8bd7a3,
+                "Hot reload · Ctrl+F5",
+                Message::HotReload,
+            ),
+        ];
+        if file
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+        {
+            tools.push(EditorTool::new(
+                "preview",
+                palette::SECONDARY,
+                "Preview SVG",
+                Message::ToggleSvg,
+            ));
+        }
+        tools
+    }
+
+    fn editor_header<'a>(&'a self, file: &'a Document) -> Element<'a, Message> {
+        let path_bar = iced::widget::responsive(move |size| {
+            container(self.file_breadcrumbs(&file.path, size.width - 14.))
                 .width(Fill)
-                .style(|_| surface(0x1c1d21)),
-            self.document_tabs(),
-            self.file_breadcrumbs(&file.path),
-            container(
-                scrollable(toolbar)
-                    .style(crate::scrollbar_style)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(7).scroller_width(6)
-                    ))
-                    .width(Fill)
-            )
-            .height(38)
+                .height(HEADER_HEIGHT)
+                .padding([0, 7])
+                .style(|_| crate::chrome(palette::PANEL))
+                .into()
+        })
+        .height(HEADER_HEIGHT);
+        let tools = self.editor_tools(file);
+        let actions = row(tools.iter().map(EditorTool::view))
+            .spacing(4)
             .align_y(iced::Center)
-            .padding([1, 10])
             .width(Fill)
-            .style(|_| surface(0x202128)),
+            .wrap()
+            .vertical_spacing(3);
+        column![
+            path_bar,
+            container(actions)
+                .width(Fill)
+                .padding([3, 8])
+                .style(|_| crate::chrome(palette::FIELD)),
         ]
         .width(Fill)
-        .height(Fill);
+        .into()
+    }
+
+    pub(crate) fn editor_menu(&self, menu: Menu) -> Element<'_, Message> {
+        let mut items = column![].spacing(2).width(Fill);
+        let title = match menu {
+            Menu::EditorFiles => {
+                items = items.push(
+                    quiet(
+                        if self.editor_focus {
+                            "Restore workspace"
+                        } else {
+                            "Focus editor"
+                        },
+                        Message::EditorFocus,
+                    )
+                    .width(Fill),
+                );
+                for file in &self.documents {
+                    let active = self.active_document.as_ref() == Some(&file.path);
+                    let parent = file.path.parent().map_or_else(String::new, path_label);
+                    let name = path_label(&file.path);
+                    let label = compact_label(&name, 236., 12.);
+                    let item = column![
+                        row![
+                            crate::icons::jetbrains(crate::entry_icon(&name, false), 14),
+                            text(label).font(MONO).size(12),
+                            if file.dirty {
+                                text("●").size(9).color(color(0xedbf79))
+                            } else {
+                                text("")
+                            },
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Center),
+                        text(compact_label(&parent, 258., 11.))
+                            .font(MONO)
+                            .size(11)
+                            .color(color(palette::SECONDARY)),
+                    ]
+                    .spacing(2);
+                    items = items.push(editor_hint(
+                        button(item)
+                            .padding([5, 8])
+                            .width(Fill)
+                            .style(move |_, status| crate::control_style(status, active))
+                            .on_press(Message::OpenFile(file.path.clone())),
+                        crate::runtime::display_path(&file.path),
+                    ));
+                }
+                "Open files"
+            }
+            Menu::EditorPath => {
+                if let Some(file) = self.active_file() {
+                    if let Some(root) = &self.project {
+                        let folders: Vec<_> = file
+                            .path
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|parent| parent.starts_with(root))
+                            .collect();
+                        for folder in folders.into_iter().rev() {
+                            items = items.push(editor_hint(
+                                quiet(
+                                    compact_label(&path_label(folder), 250., 12.),
+                                    Message::RevealFolder(folder.to_owned()),
+                                )
+                                .width(Fill),
+                                crate::runtime::display_path(folder),
+                            ));
+                        }
+                    }
+                    items = items.push(
+                        quiet("Copy full path", Message::CopyFilePath(file.path.clone()))
+                            .width(Fill),
+                    );
+                }
+                "File path"
+            }
+            _ => unreachable!("editor menu was called with a non-editor menu"),
+        };
+        container(
+            column![
+                container(text(title).size(12).color(color(palette::SECONDARY))).padding([4, 8]),
+                scrollable(items)
+                    .style(editor_scrollbar_style)
+                    .height(iced::Length::Shrink)
+                    .width(Fill),
+            ]
+            .spacing(3),
+        )
+        .padding(6)
+        .width(322)
+        .max_height(312)
+        .style(|_| {
+            surface(palette::PANEL).border(
+                iced::border::rounded(8)
+                    .width(1)
+                    .color(color(palette::BORDER)),
+            )
+        })
+        .into()
+    }
+
+    fn preview_view<'a>(
+        &'a self,
+        file: &'a Document,
+        preview: &'a Preview,
+    ) -> Element<'a, Message> {
+        let (body, status): (Element<'_, Message>, String) = match preview {
+            Preview::Image(handle, width, height) => (
+                iced::widget::image::viewer(handle.clone())
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(iced::ContentFit::ScaleDown)
+                    .into(),
+                format!("{width} × {height} px · Scroll to zoom"),
+            ),
+            Preview::Svg(handle) => (
+                iced::widget::svg(handle.clone())
+                    .width(Fill)
+                    .height(Fill)
+                    .content_fit(iced::ContentFit::ScaleDown)
+                    .into(),
+                "SVG image".into(),
+            ),
+            Preview::Page {
+                offset,
+                size,
+                text: is_text,
+                content,
+            } => (
+                scrollable(
+                    text(content)
+                        .font(MONO)
+                        .size(13)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .id("kestrel-preview")
+                .direction(scrollable::Direction::Both {
+                    vertical: scrollable::Scrollbar::new().width(7).scroller_width(5),
+                    horizontal: scrollable::Scrollbar::new().width(7).scroller_width(5),
+                })
+                .style(editor_scrollbar_style)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+                format!(
+                    "{} · {}",
+                    if *is_text { "Large text" } else { "Hex view" },
+                    Preview::range(*offset, *size)
+                ),
+            ),
+        };
+        let footer = iced::widget::responsive(move |size| {
+            let mut navigation = row![].spacing(3).align_y(iced::Center);
+            let paged = matches!(preview, Preview::Page { .. });
+            if paged {
+                for (next, icon, hint) in [
+                    (false, "chevron_left", "Previous page"),
+                    (true, "chevron_right", "Next page"),
+                ] {
+                    navigation = navigation.push(editor_hint(
+                        button(container(crate::icon(icon, 16)).center(23))
+                            .padding(0)
+                            .on_press_maybe(preview.step(next).map(|_| Message::PreviewPage(next)))
+                            .style(|_, status| crate::control_style(status, false)),
+                        hint.into(),
+                    ));
+                }
+            }
+            let reserved = if paged { 77. } else { 25. };
+            container(
+                row![
+                    editor_hint(
+                        container(crate::icon("lock_outline", 13)).center(18),
+                        "Read-only preview".into(),
+                    ),
+                    editor_hint(
+                        text(compact_label(&status, size.width - reserved - 16., 11.))
+                            .font(MONO)
+                            .size(11)
+                            .color(color(palette::SECONDARY))
+                            .width(Fill)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                        status.clone(),
+                    ),
+                    navigation,
+                ]
+                .height(26)
+                .spacing(3)
+                .align_y(iced::Center)
+                .clip(true),
+            )
+            .padding([0, 7])
+            .width(Fill)
+            .style(|_| crate::chrome(palette::SIDEBAR))
+            .into()
+        })
+        .height(26);
+        column![
+            self.document_tabs(),
+            self.editor_header(file),
+            container(body).padding(10).width(Fill).height(Fill),
+            footer,
+        ]
+        .width(Fill)
+        .height(Fill)
+        .clip(true)
+        .into()
+    }
+
+    pub(crate) fn editor_view(&self) -> Element<'_, Message> {
+        let Some(file) = self.active_file() else {
+            return column![
+                self.document_tabs(),
+                container(
+                    column![
+                        crate::icon("code", 24),
+                        text("Open a file from the sidebar")
+                            .size(13)
+                            .color(color(palette::SECONDARY)),
+                    ]
+                    .spacing(9)
+                    .align_x(iced::Center)
+                )
+                .center(Fill)
+                .style(|_| surface(palette::BACKGROUND)),
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into();
+        };
+        if let Some(preview) = &file.preview {
+            return self.preview_view(file, preview);
+        }
+        let mut pane = column![self.document_tabs(), self.editor_header(file)]
+            .width(Fill)
+            .height(Fill);
         if file.conflict {
             let alert = row![
                 text("File changed on disk").size(12),
@@ -739,7 +1289,7 @@ impl App {
                 container(alert)
                     .padding([5, 8])
                     .width(Fill)
-                    .style(|_| surface(0x39313c)),
+                    .style(|_| surface(palette::HOVER)),
             );
         }
         if let Some(query) = &self.find {
@@ -776,9 +1326,9 @@ impl App {
                 } else if let Some(issue) = issue {
                     if issue.warning { 0xe0b970 } else { 0xff8a8a }
                 } else if current.line == line {
-                    0xd8dfed
+                    palette::TEXT
                 } else {
-                    0x798493
+                    palette::MUTED
                 };
                 let stopped = file.debug_stop == Some(line);
                 gutter = gutter.push(
@@ -835,11 +1385,11 @@ impl App {
                 .wrapping(iced::widget::text::Wrapping::None)
                 .on_action(move |action| Message::Edit(action, visible))
                 .style(|_, _| text_editor::Style {
-                    background: color(0x151619).into(),
+                    background: color(palette::BACKGROUND).into(),
                     border: iced::Border::default(),
-                    placeholder: color(0x798493),
-                    value: color(0xd8dfed),
-                    selection: color(0x3b4266),
+                    placeholder: color(palette::MUTED),
+                    value: color(palette::TEXT),
+                    selection: color(palette::ACTIVE),
                 })
                 .highlight_with::<EditorHighlighter>(
                     HighlightSettings {
@@ -857,15 +1407,15 @@ impl App {
                     .width(gutter_width)
                     .height(Fill)
                     .clip(true)
-                    .style(|_| surface(0x181a20)),
+                    .style(|_| crate::chrome(palette::FIELD)),
                 container(
                     scrollable(code)
                         .id("kestrel-code-scroll")
-                        .style(crate::scrollbar_style)
+                        .style(editor_scrollbar_style)
                         .direction(scrollable::Direction::Horizontal(
                             scrollable::Scrollbar::new()
-                                .width(8)
-                                .scroller_width(6)
+                                .width(6)
+                                .scroller_width(4)
                                 .spacing(2)
                         ))
                         .width(Fill)
@@ -909,17 +1459,18 @@ impl App {
             let available = (self.window_size.width
                 - if self.maximized { 0. } else { 10. }
                 - 49.
-                - if self.sidebar {
+                - if self.sidebar && !self.editor_focus {
                     self.sidebar_width + 8.
                 } else {
                     0.
                 })
             .max(120.);
-            let compare_span = if self.layout == crate::Layout::Split && available >= 760. {
-                (available - 8.) * (1. - self.split_fraction)
-            } else {
-                available
-            };
+            let compare_span =
+                if !self.editor_focus && self.layout == crate::Layout::Split && available >= 760. {
+                    (available - 8.) * (1. - self.split_fraction)
+                } else {
+                    available
+                };
             let reference = column![
                 text("On disk").size(12),
                 scrollable(text(disk).font(MONO).size(12)).height(Fill)
@@ -960,54 +1511,131 @@ impl App {
                 },
             );
             pane = pane.push(
-                container(scrollable(problems).style(crate::scrollbar_style))
+                container(scrollable(problems).style(editor_scrollbar_style))
                     .max_height(120)
                     .width(Fill)
                     .padding([3, 7]),
             );
         }
         let position = file.content.cursor().position;
-        container(
-            pane.push(
-                container(
-                    row![
+        let problems = file.checks.len() + file.lint.len();
+        let footer = iced::widget::responsive(move |size| {
+            let narrow = size.width < 240.;
+            container(
+                row![
+                    editor_hint(
                         quiet(
-                            format!("Problems {}", file.checks.len() + file.lint.len()),
-                            Message::Problems
+                            if narrow {
+                                format!("{problems}")
+                            } else {
+                                format!("Problems {problems}")
+                            },
+                            Message::Problems,
                         ),
-                        space::horizontal(),
-                        text(format!(
+                        format!("{problems} problems"),
+                    ),
+                    space::horizontal(),
+                    text(if narrow {
+                        format!("{}:{}", position.line + 1, position.column + 1)
+                    } else {
+                        format!(
                             "Ln {}, Col {}    UTF-8",
                             position.line + 1,
                             position.column + 1
-                        ))
-                        .size(11)
-                        .color(color(0xa0a7b4))
-                    ]
-                    .align_y(iced::Center),
-                )
-                .padding([1, 8])
-                .width(Fill)
-                .style(|_| surface(0x1b1c20)),
-            ),
-        )
-        .width(Fill)
-        .height(Fill)
-        .clip(true)
-        .style(|_| {
-            surface(0x151619).border(iced::Border {
-                width: 1.,
-                color: color(0x2c2f38),
-                ..Default::default()
-            })
+                        )
+                    })
+                    .font(MONO)
+                    .size(11)
+                    .color(color(palette::SECONDARY))
+                    .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(4)
+                .align_y(iced::Center)
+                .clip(true),
+            )
+            .height(26)
+            .align_y(iced::Center)
+            .padding([0, 7])
+            .width(Fill)
+            .style(|_| crate::chrome(palette::SIDEBAR))
+            .into()
         })
-        .into()
+        .height(26);
+        container(pane.push(footer))
+            .width(Fill)
+            .height(Fill)
+            .clip(true)
+            .style(|_| {
+                surface(palette::BACKGROUND).border(iced::Border {
+                    width: 1.,
+                    color: color(palette::DIVIDER),
+                    ..Default::default()
+                })
+            })
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn long_paths_fit_without_losing_the_extension_or_splitting_a_grapheme() {
+        let name = "page-2026-10-17T12-25-30-2026-10-17T12-25-30.yml";
+        let label = compact_label(name, 133., 12.);
+        assert!(label.ends_with(".yml"));
+        assert!(label.contains('…'));
+        assert!(label.width() <= 17);
+        assert_eq!(compact_label("file.rs", 133., 12.), "file.rs");
+        let combined = "e\u{301}e\u{301}e\u{301}e\u{301}.rs";
+        let clipped = compact_label(combined, 30., 12.);
+        assert!(!clipped.contains("e…") && !clipped.ends_with('e'));
+        assert!(clipped.width() <= 4);
+    }
+
+    #[test]
+    fn tab_strip_keeps_active_tab_inside_a_narrow_split() {
+        for pane_width in [120., 210., 360., 590., 840., 1600.] {
+            for active in 0..24 {
+                let (range, width) = tab_layout(24, active, pane_width);
+                assert!(range.contains(&active));
+                assert!(range.end <= 24);
+                let controls = if range.len() < 24 && pane_width >= FOCUS_BUTTON_MIN_WIDTH {
+                    2
+                } else {
+                    1
+                };
+                let used = 16.
+                    + width * range.len() as f32
+                    + ACTION_WIDTH * controls as f32
+                    + 3. * (range.len() + controls) as f32;
+                assert!(used <= pane_width + 0.001);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod debug_tests {
     use super::*;
+
+    #[test]
+    fn edits_and_saves_text_above_the_old_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("large.txt");
+        let original = format!("{}\n", "a".repeat(1024)).repeat(2050);
+        fs::write(&path, &original).unwrap();
+        let mut document = Document::open(path.clone()).unwrap();
+        assert!(document.preview.is_none());
+        document
+            .content
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('x')));
+        document.dirty = true;
+        document.save().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("x{original}"));
+    }
+
     #[test]
     fn debug_snapshot_stops_at_the_requested_line_and_handles_short_files() {
         assert_eq!(
