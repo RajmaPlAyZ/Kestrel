@@ -84,18 +84,24 @@ impl App {
             let board_width = (size.width - 40.).clamp(250., CARD_WIDTH);
             let compact = board_width < 535.;
             let mascot_size = (size.height * 0.38).clamp(108., if compact { 142. } else { 240. });
-            let title = if self.clone_form.is_some() {
-                "Clone repository"
-            } else {
-                "Kestrel"
-            };
-            let mut intro = column![
-                text(title)
+            let title: Element<'_, Message> = if self.clone_form.is_some() {
+                text("Clone repository")
                     .size(if compact { 32 } else { 42 })
-                    .color(color(palette::TEXT)),
-            ]
-            .spacing(12)
-            .width(Fill);
+                    .color(color(palette::TEXT))
+                    .into()
+            } else {
+                iced::widget::image(self.wordmark.clone())
+                    .crop(iced::Rectangle {
+                        x: 18,
+                        y: 36,
+                        width: 686,
+                        height: 178,
+                    })
+                    .width(if compact { 152 } else { 202 })
+                    .height(if compact { 40 } else { 53 })
+                    .into()
+            };
+            let mut intro = column![title].spacing(12).width(Fill);
             if let Some(form) = &self.clone_form {
                 let ready =
                     !self.cloning && !form.url.trim().is_empty() && !form.name.trim().is_empty();

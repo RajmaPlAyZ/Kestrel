@@ -1,20 +1,5 @@
 <div align="center">
-  <img src="https://yourimageshare.com/ib/oG54frZExC.png" alt="Kestrel Logo" width="104" height="104" />
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#090D16" />
-      <stop offset="100%" stop-color="#1E293B" />
-    </linearGradient>
-    <linearGradient id="wing" x1="28" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" />
-      <stop offset="100%" stop-color="#0284C7" />
-    </linearGradient>
-  </defs>
-  <rect width="128" height="128" rx="28" fill="url(#bg)" />
-  <rect x="2" y="2" width="124" height="124" rx="26" stroke="#38BDF8" stroke-opacity="0.3" stroke-width="2" />
-  <path d="M98 28L56 54L30 44L46 66L28 96L62 78L86 100L76 68L98 28Z" fill="url(#wing)" />
-  <path d="M98 28L76 68L62 78L72 56L98 28Z" fill="#E0F2FE" fill-opacity="0.7" />
-</svg>
+  <img src="assets/kestrel-brand.png" alt="Kestrel" width="320" />
 
 # Kestrel
 

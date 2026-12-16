@@ -311,6 +311,7 @@ struct App {
     menu_origin: iced::Point,
     notice: String,
     logo: image::Handle,
+    wordmark: image::Handle,
     clone_form: Option<CloneForm>,
     cloning: bool,
     settings: settings::Settings,
@@ -391,6 +392,9 @@ impl Default for App {
             menu_origin: iced::Point::ORIGIN,
             notice: String::new(),
             logo: image::Handle::from_bytes(LOGO),
+            wordmark: image::Handle::from_bytes(
+                include_bytes!("../assets/kestrel-wordmark.png").as_slice(),
+            ),
             clone_form: None,
             cloning: false,
             settings: settings::Settings::default(),
