@@ -385,6 +385,7 @@ pub fn toolbar_tinted(name: &str, size: u32, tint: u32) -> iced::Element<'static
         "send" => "<path d='m2.5 3 11 5-11 5 2-5-2-5Zm2 5h9'/>",
         "send-selection" => "<path d='M2 3h8M2 6h6M2 9h4m3 2h5m-2-2 2 2-2 2'/>",
         "close" => "<path d='m4 4 8 8m0-8-8 8'/>",
+        "check" => "<path d='m3 8 3.5 3.5L13 5'/>",
         "save" => "<path d='M3 2.5h8l2 2V13H3V2.5Zm2 0v4h5v-4M5 13V9h6v4'/>",
         "autorenew" => {
             "<path d='M13 6a5 5 0 0 0-8.5-2L3 5.5m0-3v3h3M3 10a5 5 0 0 0 8.5 2l1.5-1.5m0 3v-3h-3'/>"

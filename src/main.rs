@@ -236,6 +236,7 @@ enum Message {
     NewEntry(bool),
     EntryName(String),
     CreateEntry,
+    CancelEntry,
     DeleteEntry,
     DeleteConfirmed(PathBuf, PathBuf, bool),
     OpenFile(PathBuf),
@@ -1555,6 +1556,10 @@ impl App {
                 } else if let Some((_, _, input)) = &mut self.new_entry {
                     *input = name;
                 }
+            }
+            Message::CancelEntry => {
+                self.new_entry = None;
+                self.rename_entry = None;
             }
             Message::CreateEntry => {
                 if let Some((source, name)) = self.rename_entry.clone() {
@@ -3215,16 +3220,47 @@ impl App {
                 })
             });
         if let Some((placeholder, value)) = field {
+            let action = |glyph, tint, hint: &str, message| {
+                editor::editor_hint(
+                    button(container(icons::toolbar_tinted(glyph, 14, tint)).center(26))
+                        .padding(0)
+                        .style(|_, status| control_style(status, false))
+                        .on_press(message),
+                    hint.into(),
+                )
+            };
             explorer = explorer.push(
-                row![
-                    text_input(placeholder, value)
-                        .id("project-entry")
-                        .on_input(Message::EntryName)
-                        .on_submit(Message::CreateEntry),
-                    quiet("✓", Message::CreateEntry),
-                    quiet("×", Message::Escape)
-                ]
-                .align_y(iced::Center),
+                container(
+                    row![
+                        text_input(placeholder, value)
+                            .id("project-entry")
+                            .font(MONO)
+                            .size(12)
+                            .padding([6, 8])
+                            .width(Fill)
+                            .style(|_, status| text_input::Style {
+                                background: color(palette::FIELD).into(),
+                                border: iced::border::rounded(5).width(1).color(color(
+                                    if matches!(status, text_input::Status::Focused { .. }) {
+                                        palette::SCROLL_THUMB
+                                    } else {
+                                        palette::DIVIDER
+                                    },
+                                )),
+                                icon: color(palette::MUTED),
+                                placeholder: color(palette::MUTED),
+                                value: color(palette::TEXT),
+                                selection: color(palette::ACTIVE),
+                            })
+                            .on_input(Message::EntryName)
+                            .on_submit(Message::CreateEntry),
+                        action("check", 0x8bd7a3, "Confirm · Enter", Message::CreateEntry),
+                        action("close", palette::SECONDARY, "Cancel", Message::CancelEntry),
+                    ]
+                    .spacing(3)
+                    .align_y(iced::Center),
+                )
+                .padding([4, 3]),
             );
         }
         let panel: Element<'_, Message> = match self.sidebar_page {
