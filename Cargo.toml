@@ -11,6 +11,7 @@ default-run = "kestrel-native"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "image", "svg", "tokio", "highlighter", "lazy"] }
 iced_term = { path = "vendor/iced_term" }
 image = { version = "0.25.10", default-features = false }
+usvg = { version = "0.45.1", default-features = false }
 rfd = "0.18"
 notify = { version = "8.2", default-features = false }
 serde = { version = "1", features = ["derive"] }

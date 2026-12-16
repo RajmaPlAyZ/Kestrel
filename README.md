@@ -70,7 +70,7 @@
 
 The EXE installer offers **Add Kestrel to PATH (current user)** and **Add Open with Kestrel to Explorer** as independent choices. Open a new terminal after setup and use `kestrel .` to open the current folder. You can also pass a quoted folder or file path. In Explorer, right-click a folder or its background and choose **Open with Kestrel**. On Windows 11 this can appear under **Show more options**.
 
-The editor supports UTF-8 files up to 8 MiB subject to line-size limits. Larger text opens in a paged read-only viewer. Images such as PNG, JPEG, WebP, GIF, and SVG have inline previews. The GIF preview shows a still frame. Files without a matching viewer open in a paged hex view. SVG previews can switch to editable source.
+The editor supports UTF-8 files up to 8 MiB, subject to line-size limits. Larger text opens in a paged read-only viewer. Images such as PNG, JPEG, WebP, GIF and SVG have inline previews. GIF previews show a still frame. Use **Image** and **Source** in the SVG toolbar to switch views. The image preview includes unsaved editor changes, which stay in the same tab. If SVG markup is invalid, you can inspect and fix it in Source. Other readable files open in a paged viewer with **View text** and **View hex** controls.
 
 ## Building from Source
 

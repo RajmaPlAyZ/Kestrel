@@ -100,6 +100,23 @@ impl Tree {
         visible
     }
 
+    pub fn relocated(&mut self, from: &Path, to: &Path) {
+        let was_expanded = self.expanded.contains_key(from);
+        self.expanded.retain(|path, _| !path.starts_with(from));
+        for parent in [from.parent(), to.parent()].into_iter().flatten() {
+            let _ = self.refresh(parent);
+        }
+        if was_expanded {
+            let _ = self.refresh(to);
+        }
+        self.selected = Some(to.to_owned());
+    }
+
+    pub fn collapse_folders(&mut self, root: &Path) {
+        self.expanded.retain(|path, _| path == root);
+        self.selected = None;
+    }
+
     pub fn changes(&mut self, root: &Path) -> Vec<PathBuf> {
         let Some(events) = &self.events else {
             return Vec::new();
@@ -194,15 +211,7 @@ pub fn terminal_location(value: &str) -> Option<(PathBuf, usize, usize)> {
 }
 
 pub fn create(root: &Path, parent: &Path, name: &str, directory: bool) -> Result<PathBuf, String> {
-    let name = name.trim();
-    if name.is_empty()
-        || name.ends_with('.')
-        || name
-            .chars()
-            .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
-    {
-        return Err("Enter a valid Windows file or folder name.".into());
-    }
+    let name = entry_name(name)?;
     let path = safe_target(root, &parent.join(name))?;
     if directory {
         fs::create_dir(&path).map_err(|e| e.to_string())?;
@@ -214,6 +223,74 @@ pub fn create(root: &Path, parent: &Path, name: &str, directory: bool) -> Result
             .map_err(|e| e.to_string())?;
     }
     Ok(PathBuf::from(runtime::display_path(&path)))
+}
+
+pub fn entry_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.ends_with('.')
+        || name.eq_ignore_ascii_case(".git")
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
+    {
+        return Err("Enter a valid Windows file or folder name.".into());
+    }
+    Ok(name)
+}
+
+pub fn move_entry(root: &Path, from: &Path, to: &Path) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let source = safe_target(root, from)?;
+    let target = safe_target(root, to)?;
+    let root = canonical(root)?;
+    for path in [&source, &target] {
+        let relative = path
+            .strip_prefix(&root)
+            .map_err(|_| "Choose a path inside the project.")?;
+        if relative
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Err("Git metadata cannot be moved from the Explorer.".into());
+        }
+    }
+    let attrs = fs::symlink_metadata(&source)
+        .map_err(|e| e.to_string())?
+        .file_attributes();
+    if attrs & 0x400 != 0 {
+        return Err("Explorer moves do not follow links or junctions.".into());
+    }
+    if source == target {
+        return Ok(PathBuf::from(runtime::display_path(&target)));
+    }
+    if attrs & 0x10 != 0
+        && target
+            .parent()
+            .is_some_and(|parent| parent.starts_with(&source))
+    {
+        return Err("A folder cannot be moved into itself.".into());
+    }
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let old = wide(&source);
+    let new = wide(&target);
+    // A zero flag set makes Windows refuse to overwrite an existing destination.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), 0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "A file or folder with that name already exists.".into()
+        } else {
+            error.to_string()
+        });
+    }
+    Ok(PathBuf::from(runtime::display_path(&target)))
 }
 
 pub fn delete(root: &Path, path: &Path) -> Result<(), String> {

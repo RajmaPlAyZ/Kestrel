@@ -68,6 +68,7 @@ if (!$MakeNsis) {
 
 Add-Type -AssemblyName System.Drawing
 $logo = [System.Drawing.Image]::FromFile((Join-Path $root 'assets/kestrel.png'))
+$wordmark = [System.Drawing.Image]::FromFile((Join-Path $root 'assets/kestrel-wordmark.png'))
 $panelPath = Join-Path $art 'welcome.bmp'
 $headerPath = Join-Path $art 'header.bmp'
 try {
@@ -75,23 +76,28 @@ try {
     $graphics = [System.Drawing.Graphics]::FromImage($panel)
     $gradient = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
         [System.Drawing.Rectangle]::new(0, 0, 164, 314),
-        [System.Drawing.Color]::FromArgb(0, 23, 31),
-        [System.Drawing.Color]::FromArgb(1, 58, 99),
-        50.0
+        [System.Drawing.Color]::FromArgb(12, 11, 33),
+        [System.Drawing.Color]::FromArgb(42, 24, 100),
+        62.0
     )
-    $line = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(55, 102, 133))
-    $accent = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(137, 201, 245))
+    $line = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(70, 164, 144, 245))
+    $accent = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(212, 198, 255))
+    $caption = [System.Drawing.Font]::new('Segoe UI', 9, [System.Drawing.FontStyle]::Regular)
     try {
         $graphics.SmoothingMode = 'AntiAlias'
         $graphics.InterpolationMode = 'HighQualityBicubic'
+        $graphics.TextRenderingHint = 'AntiAliasGridFit'
         $graphics.FillRectangle($gradient, 0, 0, 164, 314)
-        for ($offset = 0; $offset -le 72; $offset += 18) {
-            $graphics.DrawLine($line, 0, (205 + $offset), 163, (144 + $offset))
+        for ($offset = 0; $offset -le 36; $offset += 12) {
+            $graphics.DrawEllipse($line, (-64 + $offset), (32 + $offset), 280, 160)
         }
-        $graphics.DrawImage($logo, 39, 91, 86, 86)
-        $graphics.FillRectangle($accent, 25, 282, 114, 2)
+        $graphics.DrawImage($logo, 32, 72, 100, 100)
+        $graphics.DrawImage($wordmark, 20, 187, 124, 41)
+        $graphics.DrawLine($line, 22, 262, 142, 262)
+        $graphics.DrawString("Windows x64  /  ${version}", $caption, $accent, 21, 272)
         $panel.Save($panelPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
     } finally {
+        $caption.Dispose()
         $accent.Dispose()
         $line.Dispose()
         $gradient.Dispose()
@@ -103,13 +109,14 @@ try {
     try {
         $graphics.InterpolationMode = 'HighQualityBicubic'
         $graphics.Clear([System.Drawing.Color]::White)
-        $graphics.DrawImage($logo, 89, 7, 43, 43)
+        $graphics.DrawImage($logo, 94, 6, 44, 44)
         $header.Save($headerPath, [System.Drawing.Imaging.ImageFormat]::Bmp)
     } finally {
         $graphics.Dispose()
         $header.Dispose()
     }
 } finally {
+    $wordmark.Dispose()
     $logo.Dispose()
 }
 

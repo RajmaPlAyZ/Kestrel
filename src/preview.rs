@@ -30,12 +30,11 @@ impl Preview {
             return Err(io::Error::other("Choose a regular file."));
         }
         let size = metadata.len();
-        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        if matches!(extension.to_ascii_lowercase().as_str(), "svg") && size <= EDIT_LIMIT {
-            let mut bytes = Vec::new();
-            (&mut file).take(EDIT_LIMIT + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 <= EDIT_LIMIT {
-                return Ok(Some(Self::Svg(svg::Handle::from_memory(bytes))));
+        if Self::is_svg(path) && size <= EDIT_LIMIT {
+            let bytes = read_at(&mut file, 0, EDIT_LIMIT + 1)?;
+            // Broken SVG markup still opens as source so it can be inspected and fixed.
+            if let Ok(preview) = Self::svg(bytes) {
+                return Ok(Some(preview));
             }
         } else if size <= IMAGE_LIMIT {
             // Detect images by signature so preview works even without an extension.
@@ -60,12 +59,43 @@ impl Preview {
                 return Self::page(path, 0, false).map(Some);
             }
         }
-        let sample = read_at(&mut file, 0, PAGE)?;
-        let text = looks_like_text(&sample);
+        let text = looks_like_text(&read_at(&mut file, 0, PAGE)?);
         if text && size <= EDIT_LIMIT {
             Ok(None)
         } else {
             Self::page(path, 0, text).map(Some)
+        }
+    }
+
+    pub(crate) fn is_svg(path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    }
+
+    pub(crate) fn svg(bytes: Vec<u8>) -> io::Result<Self> {
+        if bytes.len() as u64 > EDIT_LIMIT {
+            return Err(io::Error::other(
+                "SVG exceeds the image preview size limit.",
+            ));
+        }
+        let source = std::str::from_utf8(&bytes)
+            .map_err(|_| io::Error::other("SVG image preview requires UTF-8 source."))?;
+        usvg::Tree::from_str(
+            source.trim_start_matches('\u{feff}'),
+            &usvg::Options::default(),
+        )
+        .map_err(|error| io::Error::other(format!("Cannot preview SVG: {error}")))?;
+        Ok(Self::Svg(svg::Handle::from_memory(bytes)))
+    }
+
+    pub(crate) fn text_on_disk(path: &Path) -> io::Result<bool> {
+        Ok(looks_like_text(&read_at(&mut File::open(path)?, 0, PAGE)?))
+    }
+
+    pub(crate) fn page_mode(&self) -> Option<(u64, bool)> {
+        match self {
+            Self::Page { offset, text, .. } => Some((*offset, *text)),
+            _ => None,
         }
     }
 
@@ -135,7 +165,9 @@ fn read_at(file: &mut File, offset: u64, count: u64) -> io::Result<Vec<u8>> {
 }
 
 fn looks_like_text(bytes: &[u8]) -> bool {
-    !bytes.contains(&0)
+    !bytes
+        .iter()
+        .any(|byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
         && std::str::from_utf8(bytes)
             .err()
             .is_none_or(|error| error.error_len().is_none())
@@ -210,6 +242,22 @@ mod tests {
         assert!(matches!(
             Preview::open(&path).unwrap(),
             Some(Preview::Image(..))
+        ));
+    }
+
+    #[test]
+    fn broken_svg_falls_back_to_text_and_broken_png_falls_back_to_hex() {
+        let directory = tempfile::tempdir().unwrap();
+        let svg = directory.path().join("broken.SVG");
+        std::fs::write(&svg, "<svg><unfinished").unwrap();
+        assert!(Preview::open(&svg).unwrap().is_none());
+        assert!(Preview::svg(b"<svg><unfinished".to_vec()).is_err());
+
+        let png = directory.path().join("broken");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(matches!(
+            Preview::open(&png).unwrap(),
+            Some(Preview::Page { text: false, .. })
         ));
     }
 }

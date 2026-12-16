@@ -275,6 +275,7 @@ pub(crate) struct Document {
     pub(crate) read_version: u64,
     pub(crate) path: PathBuf,
     pub(crate) preview: Option<Preview>,
+    pub(crate) svg_source_loaded: bool,
     pub(crate) debug_stop: Option<usize>,
     max_columns: usize,
     disk: String,
@@ -330,32 +331,18 @@ impl Document {
                 Ok(text) if editor_sized(&text) => (text, None),
                 Ok(_) => (String::new(), Some(Preview::page(&path, 0, true)?)),
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::InvalidData) => {
-                    (String::new(), Some(Preview::page(&path, 0, false)?))
+                    let text =
+                        fs::metadata(&path)?.len() > EDIT_LIMIT && Preview::text_on_disk(&path)?;
+                    (String::new(), Some(Preview::page(&path, 0, text)?))
                 }
                 Err(error) => return Err(error),
             },
         };
         let watch_changed = Arc::new(AtomicBool::new(false));
-        let changed = watch_changed.clone();
-        let watched_path = path.clone();
-        let watcher = if preview.is_none() {
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event.as_ref().map_or(true, |event| {
-                    event.need_rescan() || event.paths.iter().any(|path| path == &watched_path)
-                }) {
-                    changed.store(true, Ordering::Release);
-                }
-            })
-            .and_then(|mut watcher| {
-                if let Some(parent) = path.parent() {
-                    watcher.watch(parent, RecursiveMode::NonRecursive)?;
-                }
-                Ok(watcher)
-            })
-            .ok()
-        } else {
-            None
-        };
+        let watcher = preview
+            .is_none()
+            .then(|| Self::watch(&path, watch_changed.clone()))
+            .flatten();
         let content = text_editor::Content::with_text(&disk);
         let max_columns = max_columns(&disk);
         Ok(Self {
@@ -366,6 +353,7 @@ impl Document {
             refreshing: false,
             read_version: 0,
             watch_changed,
+            svg_source_loaded: preview.is_none() && Preview::is_svg(&path),
             path,
             check_at: preview.is_none().then(Instant::now),
             preview,
@@ -384,6 +372,40 @@ impl Document {
             lint: Vec::new(),
             watcher,
         })
+    }
+
+    fn watch(path: &Path, changed: Arc<AtomicBool>) -> Option<RecommendedWatcher> {
+        let watched_path = path.to_owned();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event.as_ref().map_or(true, |event| {
+                    event.need_rescan() || event.paths.iter().any(|path| path == &watched_path)
+                }) {
+                    changed.store(true, Ordering::Release);
+                }
+            })
+            .ok()?;
+        watcher
+            .watch(path.parent()?, RecursiveMode::NonRecursive)
+            .ok()?;
+        Some(watcher)
+    }
+
+    pub(crate) fn relocate(&mut self, path: PathBuf) {
+        if self.svg_source_loaded && !Preview::is_svg(&path) {
+            self.preview = None;
+        }
+        self.svg_source_loaded =
+            Preview::is_svg(&path) && (self.preview.is_none() || self.svg_source_loaded);
+        self.path = path;
+        self.refreshing = false;
+        self.read_version = self.read_version.wrapping_add(1);
+        self.watch_changed.store(true, Ordering::Release);
+        self.watcher = if self.preview.is_none() || self.svg_source_loaded {
+            Self::watch(&self.path, self.watch_changed.clone())
+        } else {
+            None
+        };
     }
 
     pub(crate) fn debug_text(&self) -> Result<String, &'static str> {
@@ -919,23 +941,13 @@ impl App {
     }
 
     fn editor_tools(&self, file: &Document) -> Vec<EditorTool> {
-        if let Some(preview) = &file.preview {
-            let mut tools = Vec::new();
-            if matches!(preview, Preview::Svg(_)) {
-                tools.push(EditorTool::new(
-                    "code",
-                    palette::SECONDARY,
-                    "Edit SVG source",
-                    Message::ToggleSvg,
-                ));
-            }
-            tools.push(EditorTool::new(
+        if file.preview.is_some() {
+            return vec![EditorTool::new(
                 "autorenew",
                 palette::MUTED,
                 "Refresh preview",
                 Message::RefreshPreview,
-            ));
-            return tools;
+            )];
         }
         let cursor = file.content.cursor();
         let has_selection = cursor
@@ -945,7 +957,7 @@ impl App {
         let stop = file.debug_stop;
         let can_send = terminal_ready && has_selection;
         let can_debug = terminal_ready && stop.is_some();
-        let mut tools = vec![
+        vec![
             EditorTool {
                 icon: if stop.is_some() {
                     "breakpoint-active"
@@ -997,20 +1009,7 @@ impl App {
                 "Hot reload · Ctrl+F5",
                 Message::HotReload,
             ),
-        ];
-        if file
-            .path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-        {
-            tools.push(EditorTool::new(
-                "preview",
-                palette::SECONDARY,
-                "Preview SVG",
-                Message::ToggleSvg,
-            ));
-        }
-        tools
+        ]
     }
 
     fn editor_header<'a>(&'a self, file: &'a Document) -> Element<'a, Message> {
@@ -1024,7 +1023,36 @@ impl App {
         })
         .height(HEADER_HEIGHT);
         let tools = self.editor_tools(file);
-        let actions = row(tools.iter().map(EditorTool::view))
+        let mut actions = row(tools.iter().map(EditorTool::view));
+        if Preview::is_svg(&file.path) {
+            let image = matches!(file.preview, Some(Preview::Svg(_)));
+            for (label, selected, message) in [
+                ("Image", image, Message::SvgImage),
+                ("Source", !image, Message::SvgSource),
+            ] {
+                actions = actions.push(
+                    button(text(label).size(12))
+                        .padding([4, 8])
+                        .on_press_maybe((!selected).then_some(message))
+                        .style(move |_, status| crate::control_style(status, selected)),
+                );
+            }
+        }
+        if let Some((_, text_mode)) = file.preview.as_ref().and_then(Preview::page_mode) {
+            actions = actions.push(editor_hint(
+                button(text(if text_mode { "View hex" } else { "View text" }).size(12))
+                    .padding([4, 8])
+                    .on_press(Message::TogglePreviewEncoding)
+                    .style(|_, status| crate::control_style(status, false)),
+                if text_mode {
+                    "Show raw bytes"
+                } else {
+                    "Decode as UTF-8 with replacement characters"
+                }
+                .into(),
+            ));
+        }
+        let actions = actions
             .spacing(4)
             .align_y(iced::Center)
             .width(Fill)
@@ -1187,7 +1215,11 @@ impl App {
                 .into(),
                 format!(
                     "{} · {}",
-                    if *is_text { "Large text" } else { "Hex view" },
+                    if *is_text {
+                        "Text view (UTF-8)"
+                    } else {
+                        "Hex view"
+                    },
                     Preview::range(*offset, *size)
                 ),
             ),

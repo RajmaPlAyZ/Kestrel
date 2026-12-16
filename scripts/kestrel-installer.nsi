@@ -18,7 +18,6 @@ SetCompressorDictSize 32
 Name "Kestrel ${VERSION}"
 OutFile "${SETUP_EXE}"
 InstallDir "$LOCALAPPDATA\Programs\Kestrel"
-InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 BrandingText "Kestrel | Windows x64"
@@ -36,15 +35,18 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "See the included license notices."
 !define MUI_HEADERIMAGE_UNBITMAP "${HEADER_BITMAP}"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
-!define MUI_WELCOMEPAGE_TITLE "Install Kestrel"
-!define MUI_WELCOMEPAGE_TEXT "Set up the native Windows workbench with the code editor and embedded Herdr runtime.$\r$\n$\r$\nSetup runs offline."
+!define MUI_WELCOMEPAGE_TITLE "Install Kestrel ${VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "Edit files, preview SVGs and run terminal agents in one native Windows workspace.$\r$\n$\r$\nSetup works offline. You can choose whether to add Kestrel to PATH and File Explorer."
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose where to install Kestrel. Setup also adds Kestrel to the Start menu and Windows Installed apps."
 !define MUI_FINISHPAGE_TITLE "Kestrel is ready"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\kestrel.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Open Kestrel"
 
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowUpdateWelcome
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdateOptions
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdateOptions
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -53,6 +55,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "See the included license notices."
 !insertmacro MUI_LANGUAGE "English"
 
 Var SetupMutex
+Var Updating
 
 !macro UpdateUserPath mode
     System::Call 'kernel32::SetEnvironmentVariableW(w "KESTREL_PATH_MODE", w "${mode}")'
@@ -98,7 +101,42 @@ Function .onInit
         SetErrorLevel 1
         Quit
     ${EndIf}
-    Call LoadChoices
+    Call DetectInstallation
+FunctionEnd
+
+Function DetectInstallation
+    StrCpy $Updating 0
+    ReadRegStr $0 HKCU "${APP_KEY}" "InstallDir"
+    Call CheckInstallDirectory
+    ${If} $Updating == 0
+        ReadRegStr $0 HKCU "${ARP_KEY}" "InstallLocation"
+        Call CheckInstallDirectory
+    ${EndIf}
+FunctionEnd
+
+Function CheckInstallDirectory
+    ${If} $0 != ""
+        ${If} ${FileExists} "$0\kestrel.exe"
+        ${OrIf} ${FileExists} "$0\kestrel-native.exe"
+            StrCpy $INSTDIR "$0"
+            StrCpy $Updating 1
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+Function ShowUpdateWelcome
+    ${If} $Updating == 1
+        SendMessage $mui.WelcomePage.Title ${WM_SETTEXT} 0 "STR:Update Kestrel ${VERSION}"
+        SendMessage $mui.WelcomePage.Text ${WM_SETTEXT} 0 "STR:Kestrel is installed in the folder below.$\r$\n$INSTDIR$\r$\n$\r$\nClose Kestrel, then select Update. Setup replaces the application in this folder and keeps your settings and integrations."
+        GetDlgItem $0 $HWNDPARENT 1
+        SendMessage $0 ${WM_SETTEXT} 0 "STR:&Update"
+    ${EndIf}
+FunctionEnd
+
+Function SkipUpdateOptions
+    ${If} $Updating == 1
+        Abort
+    ${EndIf}
 FunctionEnd
 
 Section "Kestrel" Core
@@ -135,11 +173,17 @@ installed:
 SectionEnd
 
 Section "Add Kestrel to PATH (current user)" PathOption
+    ${If} $Updating == 1
+        Return
+    ${EndIf}
     WriteRegDWORD HKCU "${APP_KEY}" "PathEnabled" 1
     !insertmacro UpdateUserPath Add
 SectionEnd
 
 Section "Add Open with Kestrel to Explorer" ExplorerOption
+    ${If} $Updating == 1
+        Return
+    ${EndIf}
     WriteRegDWORD HKCU "${APP_KEY}" "ExplorerEnabled" 1
     WriteRegStr HKCU "${FOLDER_VERB}" "" "Open with Kestrel"
     WriteRegStr HKCU "${FOLDER_VERB}" "Icon" '"$INSTDIR\kestrel.exe",0'
@@ -150,6 +194,9 @@ Section "Add Open with Kestrel to Explorer" ExplorerOption
 SectionEnd
 
 Section "-Apply integration choices"
+    ${If} $Updating == 1
+        Return
+    ${EndIf}
     ${IfNot} ${SectionIsSelected} ${PathOption}
         WriteRegDWORD HKCU "${APP_KEY}" "PathEnabled" 0
         !insertmacro UpdateUserPath Remove
@@ -161,21 +208,6 @@ Section "-Apply integration choices"
     ${EndIf}
     System::Call 'shell32::SHChangeNotify(l 0x08000000, i 0, p 0, p 0)'
 SectionEnd
-
-Function LoadChoices
-    ClearErrors
-    ReadRegDWORD $0 HKCU "${APP_KEY}" "PathEnabled"
-    ${IfNot} ${Errors}
-    ${AndIf} $0 == 0
-        !insertmacro UnselectSection ${PathOption}
-    ${EndIf}
-    ClearErrors
-    ReadRegDWORD $0 HKCU "${APP_KEY}" "ExplorerEnabled"
-    ${IfNot} ${Errors}
-    ${AndIf} $0 == 0
-        !insertmacro UnselectSection ${ExplorerOption}
-    ${EndIf}
-FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
     !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Install the Kestrel editor and embedded Runtime."

@@ -27,7 +27,7 @@ use iced_term::{Terminal, TerminalView, settings::BackendSettings};
 use icons::{entry_icon, icon};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const RUNTIME: &[u8] = include_bytes!(env!("KESTREL_EMBEDDED_RUNTIME"));
@@ -154,6 +154,12 @@ enum Message {
     BeginResize(ResizeTarget),
     PointerMoved(iced::Point),
     EndResize,
+    PointerReleased,
+    BeginEntryDrag(PathBuf, bool),
+    EntryHover(PathBuf, bool, DropZone),
+    EntryLeave(PathBuf),
+    ExplorerHovered(bool),
+    DeleteExplorerSelection,
     TerminalScroll(u64, i32),
     ScanAgents,
     AgentsDetected(agents::Discovery),
@@ -201,7 +207,12 @@ enum Message {
     SendSelection,
     WebLink(&'static str),
     Shortcuts,
-    EntryMenu(PathBuf, f32),
+    EntryMenu(PathBuf),
+    RenameEntry,
+    ChooseMoveFolder,
+    MoveEntryTo(PathBuf, PathBuf, PathBuf),
+    CopyRelativePath(PathBuf),
+    RevealInExplorer(PathBuf),
     Layout(Layout),
     Sidebar,
     Home,
@@ -221,6 +232,7 @@ enum Message {
     ToggleFollow,
     ToggleFiles,
     RefreshFiles,
+    CollapseFolders,
     NewEntry(bool),
     EntryName(String),
     CreateEntry,
@@ -231,7 +243,9 @@ enum Message {
     CopyFilePath(PathBuf),
     PreviewPage(bool),
     RefreshPreview,
-    ToggleSvg,
+    SvgSource,
+    SvgImage,
+    TogglePreviewEncoding,
     CloseFile(PathBuf),
     FileClosed(PathBuf, bool),
     Edit(text_editor::Action, usize),
@@ -273,6 +287,34 @@ struct Session {
     launch: Launch,
 }
 
+const EXPLORER_ROW_HEIGHT: f32 = 26.;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropZone {
+    Above,
+    Into,
+    Below,
+}
+
+struct EntryDrag {
+    source: PathBuf,
+    origin: iced::Point,
+    moved: bool,
+    target: Option<(PathBuf, bool, DropZone)>,
+}
+
+impl EntryDrag {
+    fn destination(&self) -> Option<&Path> {
+        let (target, _, zone) = self.target.as_ref()?;
+        let folder = match zone {
+            DropZone::Into => target.as_path(),
+            DropZone::Above | DropZone::Below => target.parent()?,
+        };
+        (self.moved && self.source.parent() != Some(folder) && !folder.starts_with(&self.source))
+            .then_some(folder)
+    }
+}
+
 struct App {
     project: Option<PathBuf>,
     tree: project::Tree,
@@ -281,6 +323,9 @@ struct App {
     recent_changes: VecDeque<PathBuf>,
     files_open: bool,
     new_entry: Option<(bool, PathBuf, String)>,
+    rename_entry: Option<(PathBuf, String)>,
+    entry_drag: Option<EntryDrag>,
+    explorer_hovered: bool,
     documents: Vec<Document>,
     active_document: Option<PathBuf>,
     runtime: Option<runtime::Runtime>,
@@ -322,7 +367,6 @@ struct App {
     runtime_rename: Option<(String, String)>,
     polling_runtime: bool,
     runtime_open: bool,
-    context_y: f32,
     shortcuts: bool,
     show_problems: bool,
     agent_paths: HashMap<String, Option<PathBuf>>,
@@ -362,6 +406,9 @@ impl Default for App {
             recent_changes: VecDeque::new(),
             files_open: true,
             new_entry: None,
+            rename_entry: None,
+            entry_drag: None,
+            explorer_hovered: false,
             documents: Vec::new(),
             active_document: None,
             runtime: None,
@@ -405,7 +452,6 @@ impl Default for App {
             runtime_rename: None,
             polling_runtime: false,
             runtime_open: true,
-            context_y: 120.0,
             shortcuts: false,
             show_problems: false,
             agent_paths: HashMap::new(),
@@ -493,12 +539,17 @@ impl App {
                 }
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,
-                )) => return Some(Message::EndResize),
+                )) => return Some(Message::PointerReleased),
                 _ => {}
             }
             if let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
             {
                 return match key.as_ref() {
+                    keyboard::Key::Named(Named::Delete)
+                        if modifiers.shift() && status == iced::event::Status::Ignored =>
+                    {
+                        Some(Message::DeleteExplorerSelection)
+                    }
                     keyboard::Key::Named(Named::F5) if modifiers.control() => {
                         Some(Message::HotReload)
                     }
@@ -608,6 +659,10 @@ impl App {
             }
             Message::PointerMoved(point) => {
                 self.pointer = point;
+                if let Some(drag) = &mut self.entry_drag {
+                    let distance = point - drag.origin;
+                    drag.moved |= distance.x.abs().max(distance.y.abs()) >= 6.;
+                }
                 if let Some((target, origin, start)) = self.resizing {
                     let delta = point - origin;
                     match target {
@@ -644,7 +699,70 @@ impl App {
                     }
                 }
             }
-            Message::EndResize => self.resizing = None,
+            Message::EndResize => {
+                self.resizing = None;
+                self.entry_drag = None;
+            }
+            Message::BeginEntryDrag(path, directory) => {
+                self.tree.selected = Some(path.clone());
+                self.entry_drag = Some(EntryDrag {
+                    source: path.clone(),
+                    origin: self.pointer,
+                    moved: false,
+                    target: Some((path, directory, DropZone::Into)),
+                });
+            }
+            Message::EntryHover(path, directory, zone) => {
+                if let Some(drag) = &mut self.entry_drag {
+                    drag.target = Some((path, directory, zone));
+                }
+            }
+            Message::EntryLeave(path) => {
+                if let Some(drag) = &mut self.entry_drag
+                    && drag
+                        .target
+                        .as_ref()
+                        .is_some_and(|(target, _, _)| *target == path)
+                {
+                    drag.target = None;
+                }
+            }
+            Message::PointerReleased => {
+                self.resizing = None;
+                if let Some(drag) = self.entry_drag.take() {
+                    if let Some(folder) = drag.destination()
+                        && let Some(root) = self.project.clone()
+                    {
+                        let folder = folder.to_owned();
+                        return self.update(Message::MoveEntryTo(root, drag.source, folder));
+                    }
+                    if !drag.moved
+                        && let Some((target, directory, _)) = drag.target
+                        && target == drag.source
+                    {
+                        return self.update(if directory {
+                            Message::Browse(target)
+                        } else {
+                            Message::OpenFile(target)
+                        });
+                    }
+                }
+            }
+            Message::ExplorerHovered(hovered) => self.explorer_hovered = hovered,
+            Message::DeleteExplorerSelection => {
+                if self.explorer_hovered
+                    && self.sidebar
+                    && self.sidebar_page == SidebarPage::Files
+                    && !self.home
+                    && !self.editor_focus
+                    && self.settings.page.is_none()
+                    && self.rename_entry.is_none()
+                    && self.new_entry.is_none()
+                    && matches!(self.menu, None | Some(Menu::Explorer))
+                {
+                    return self.update(Message::DeleteEntry);
+                }
+            }
             Message::TerminalScroll(id, offset) => {
                 if let Some(session) = self.terminals.iter_mut().find(|s| s.id == id) {
                     let (_, current) = session.terminal.scrollback();
@@ -1052,10 +1170,74 @@ impl App {
                 self.menu = None;
                 self.shortcuts = !self.shortcuts;
             }
-            Message::EntryMenu(path, y) => {
+            Message::EntryMenu(path) => {
                 self.tree.selected = Some(path);
-                self.context_y = y;
+                self.menu_origin = self.pointer;
                 self.menu = Some(Menu::Explorer);
+            }
+            Message::RenameEntry => {
+                self.menu = None;
+                if let Some(path) = &self.tree.selected
+                    && let Some(name) = path.file_name()
+                {
+                    self.new_entry = None;
+                    self.rename_entry = Some((path.clone(), name.to_string_lossy().into_owned()));
+                    return iced::widget::operation::focus("project-entry")
+                        .chain(iced::widget::operation::select_all("project-entry"));
+                }
+            }
+            Message::ChooseMoveFolder => {
+                self.menu = None;
+                if let (Some(root), Some(source)) =
+                    (self.project.clone(), self.tree.selected.clone())
+                {
+                    return Task::perform(
+                        async move {
+                            let folder = rfd::AsyncFileDialog::new()
+                                .set_directory(&root)
+                                .pick_folder()
+                                .await;
+                            folder.map(|folder| (root, source, folder.path().to_owned()))
+                        },
+                        |choice| match choice {
+                            Some((root, source, folder)) => {
+                                Message::MoveEntryTo(root, source, folder)
+                            }
+                            None => Message::DismissMenu,
+                        },
+                    );
+                }
+            }
+            Message::MoveEntryTo(root, source, folder) => {
+                if self.project.as_ref() == Some(&root)
+                    && let Some(name) = source.file_name()
+                {
+                    self.relocate_entry(&source, &folder.join(name));
+                }
+            }
+            Message::CopyRelativePath(path) => {
+                self.menu = None;
+                if let Some(relative) = self
+                    .project
+                    .as_ref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                {
+                    return iced::clipboard::write(relative.to_string_lossy().into_owned());
+                }
+            }
+            Message::RevealInExplorer(path) => {
+                use std::os::windows::process::CommandExt;
+                self.menu = None;
+                let windows =
+                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+                if let Err(error) =
+                    std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+                        .raw_arg(format!("/select,\"{}\"", path.display()))
+                        .creation_flags(runtime::NO_WINDOW)
+                        .spawn()
+                {
+                    self.notice = error.to_string();
+                }
             }
             Message::RuntimePoll => {
                 if !self.polling_runtime
@@ -1130,6 +1312,8 @@ impl App {
                 self.find = None;
                 self.compare = false;
                 self.new_entry = None;
+                self.rename_entry = None;
+                self.entry_drag = None;
                 self.shortcuts = false;
             }
             Message::Notice(notice) => {
@@ -1254,6 +1438,8 @@ impl App {
                     self.editor_focus = false;
                     project::remember(&mut self.recents, &path);
                     self.new_entry = None;
+                    self.rename_entry = None;
+                    self.entry_drag = None;
                     self.project = Some(path);
                 }
                 self.home = false;
@@ -1336,9 +1522,16 @@ impl App {
                     self.notice = error;
                 }
             }
+            Message::CollapseFolders => {
+                self.menu = None;
+                if let Some(root) = &self.project {
+                    self.tree.collapse_folders(root);
+                }
+            }
             Message::ToggleFiles => self.files_open = !self.files_open,
             Message::NewEntry(directory) => {
                 self.menu = None;
+                self.rename_entry = None;
                 if let Some(root) = &self.project {
                     let parent = self
                         .tree
@@ -1357,11 +1550,24 @@ impl App {
                 }
             }
             Message::EntryName(name) => {
-                if let Some((_, _, input)) = &mut self.new_entry {
+                if let Some((_, input)) = &mut self.rename_entry {
+                    *input = name;
+                } else if let Some((_, _, input)) = &mut self.new_entry {
                     *input = name;
                 }
             }
             Message::CreateEntry => {
+                if let Some((source, name)) = self.rename_entry.clone() {
+                    match project::entry_name(&name) {
+                        Ok(name) => {
+                            if self.relocate_entry(&source, &source.with_file_name(name)) {
+                                self.rename_entry = None;
+                            }
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                    return Task::none();
+                }
                 if let (Some(root), Some((directory, parent, name))) =
                     (&self.project, &self.new_entry)
                 {
@@ -1382,6 +1588,7 @@ impl App {
             Message::DeleteEntry => {
                 self.menu = None;
                 if let (Some(root), Some(path)) = (self.project.clone(), self.tree.selected.clone())
+                    && path != root
                 {
                     return Task::perform(
                         async move {
@@ -1400,6 +1607,15 @@ impl App {
             }
             Message::DeleteConfirmed(root, path, confirmed) => {
                 if confirmed && self.project.as_ref() == Some(&root) {
+                    if self
+                        .documents
+                        .iter()
+                        .any(|file| file.path.starts_with(&path) && file.dirty)
+                    {
+                        self.notice =
+                            "Save or close the unsaved files before deleting this entry.".into();
+                        return Task::none();
+                    }
                     match project::delete(&root, &path) {
                         Ok(()) => {
                             self.documents
@@ -1833,31 +2049,64 @@ impl App {
                     }
                 }
             }
-            Message::RefreshPreview | Message::ToggleSvg => {
+            Message::RefreshPreview
+            | Message::SvgSource
+            | Message::SvgImage
+            | Message::TogglePreviewEncoding => {
                 self.menu = None;
-                let toggle_svg = matches!(msg, Message::ToggleSvg);
-                if let Some(file) = self.documents.iter_mut().find(|file| {
-                    self.active_document.as_ref() == Some(&file.path)
-                        && (file.preview.is_some()
-                            || (toggle_svg
-                                && file
-                                    .path
-                                    .extension()
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))))
-                }) {
-                    if file.dirty {
-                        self.notice = "Save the SVG before switching to its preview.".into();
-                        return Task::none();
-                    }
-                    let source =
-                        toggle_svg && matches!(file.preview, Some(preview::Preview::Svg(_)));
-                    match Document::open_mode(file.path.clone(), source) {
-                        Ok(reopened) => {
-                            *file = reopened;
-                            self.notice.clear();
+                if let Some(file) = self
+                    .documents
+                    .iter_mut()
+                    .find(|file| self.active_document.as_ref() == Some(&file.path))
+                {
+                    use preview::Preview;
+                    let result = match msg {
+                        Message::SvgSource if Preview::is_svg(&file.path) => {
+                            if file.svg_source_loaded {
+                                file.preview = None;
+                                Ok(())
+                            } else {
+                                Document::open_mode(file.path.clone(), true)
+                                    .map(|source| *file = source)
+                            }
                         }
-                        Err(error) => self.notice = error.to_string(),
-                    }
+                        Message::SvgImage if Preview::is_svg(&file.path) => {
+                            let source = if file.svg_source_loaded {
+                                Ok(file.content.text())
+                            } else {
+                                Document::read(&file.path)
+                            };
+                            source
+                                .and_then(|text| Preview::svg(text.into_bytes()))
+                                .map(|image| file.preview = Some(image))
+                        }
+                        Message::RefreshPreview
+                            if file.svg_source_loaded
+                                && matches!(file.preview, Some(Preview::Svg(_))) =>
+                        {
+                            Preview::svg(file.content.text().into_bytes())
+                                .map(|image| file.preview = Some(image))
+                        }
+                        Message::TogglePreviewEncoding | Message::RefreshPreview => {
+                            if let Some((offset, text)) =
+                                file.preview.as_ref().and_then(Preview::page_mode)
+                            {
+                                let text = text ^ matches!(msg, Message::TogglePreviewEncoding);
+                                Preview::page(&file.path, offset, text)
+                                    .map(|page| file.preview = Some(page))
+                            } else if file.preview.is_some()
+                                && matches!(msg, Message::RefreshPreview)
+                            {
+                                Document::open(file.path.clone()).map(|reopened| *file = reopened)
+                            } else {
+                                return Task::none();
+                            }
+                        }
+                        _ => return Task::none(),
+                    };
+                    self.notice = result
+                        .err()
+                        .map_or_else(String::new, |error| error.to_string());
                 }
             }
             Message::Launch(launch) => {
@@ -2420,7 +2669,15 @@ impl App {
                         (self.window_size.height - 428.).max(34. + inset),
                     ),
                 ),
-                Menu::Explorer => (28., self.context_y),
+                Menu::Explorer => (
+                    self.menu_origin
+                        .x
+                        .clamp(8., (self.window_size.width - 274.).max(8.)),
+                    self.menu_origin.y.clamp(
+                        34. + inset,
+                        (self.window_size.height - 300.).max(34. + inset),
+                    ),
+                ),
                 Menu::RuntimeTab => (
                     self.menu_origin
                         .x
@@ -2723,6 +2980,63 @@ impl App {
         }
     }
 
+    fn relocate_entry(&mut self, source: &Path, target: &Path) -> bool {
+        let Some(root) = &self.project else {
+            return false;
+        };
+        if self
+            .documents
+            .iter()
+            .any(|file| file.path.starts_with(target) && !file.path.starts_with(source))
+        {
+            self.notice = "Close the document at the destination before moving this entry.".into();
+            return false;
+        }
+        let target = match project::move_entry(root, source, target) {
+            Ok(target) => target,
+            Err(error) => {
+                self.notice = error;
+                return false;
+            }
+        };
+        let remap = |path: &Path| {
+            path.strip_prefix(source).ok().map(|relative| {
+                if relative.as_os_str().is_empty() {
+                    target.clone()
+                } else {
+                    target.join(relative)
+                }
+            })
+        };
+        for file in &mut self.documents {
+            if let Some(path) = remap(&file.path) {
+                file.relocate(path);
+            }
+        }
+        for path in self
+            .active_document
+            .iter_mut()
+            .chain(self.history.iter_mut())
+        {
+            if let Some(new_path) = remap(path) {
+                *path = new_path;
+            }
+        }
+        self.tree.relocated(source, &target);
+        self.git_due = Instant::now();
+        self.change_due = Instant::now();
+        self.change_recheck = Instant::now();
+        self.notice = format!("Moved to {}", target.display());
+        true
+    }
+
+    fn drop_zone(&self, path: &Path) -> Option<DropZone> {
+        let drag = self.entry_drag.as_ref()?;
+        drag.destination()?;
+        let (target, _, zone) = drag.target.as_ref()?;
+        (target == path).then_some(*zone)
+    }
+
     fn editor_pane(&self) -> Element<'_, Message> {
         column![self.editor_view()].height(Fill).width(Fill).into()
     }
@@ -2735,13 +3049,7 @@ impl App {
             .to_string_lossy();
         let mut files = column![].spacing(1);
         if self.files_open {
-            for (index, (depth, entry, open)) in self.tree.visible(project).into_iter().enumerate()
-            {
-                let action = if entry.directory {
-                    Message::Browse(entry.path.clone())
-                } else {
-                    Message::OpenFile(entry.path.clone())
-                };
+            for (depth, entry, open) in self.tree.visible(project) {
                 let chevron: Element<'_, Message> = if entry.directory {
                     icons::jetbrains(if open { "down" } else { "chevron" }, 12).into()
                 } else {
@@ -2764,11 +3072,48 @@ impl App {
                 .clip(true);
                 let selected = self.tree.selected.as_ref() == Some(&entry.path)
                     || self.active_document.as_ref() == Some(&entry.path);
-                let item = button(content)
+                let drop_zone = self.drop_zone(&entry.path);
+                let drop_target = drop_zone == Some(DropZone::Into);
+                let item = container(content)
                     .padding([4, 6])
+                    .height(EXPLORER_ROW_HEIGHT)
+                    .align_y(iced::Center)
                     .width(Fill)
-                    .style(move |_, status| control_style(status, selected))
-                    .on_press(action);
+                    .style(move |_| {
+                        let style = control_style(button::Status::Active, selected || drop_target);
+                        container::Style {
+                            text_color: Some(style.text_color),
+                            background: style.background,
+                            border: if drop_target {
+                                iced::border::rounded(6)
+                                    .width(1.)
+                                    .color(color(palette::ACCENT))
+                            } else {
+                                style.border
+                            },
+                            ..Default::default()
+                        }
+                    });
+                let item: Element<'_, Message> =
+                    match drop_zone {
+                        Some(zone @ (DropZone::Above | DropZone::Below)) => stack![
+                            item,
+                            container(container(space::vertical()).width(Fill).height(2).style(
+                                |_| container::Style::default().background(color(palette::ACCENT))
+                            ))
+                            .width(Fill)
+                            .height(Fill)
+                            .align_y(if zone == DropZone::Above {
+                                iced::alignment::Vertical::Top
+                            } else {
+                                iced::alignment::Vertical::Bottom
+                            })
+                        ]
+                        .into(),
+                        _ => item.into(),
+                    };
+                let path = entry.path.clone();
+                let directory = entry.directory;
                 files = files.push(
                     mouse_area(
                         container(editor::editor_hint(
@@ -2782,16 +3127,34 @@ impl App {
                         .width(Fill)
                         .clip(true),
                     )
-                    .on_right_press(Message::EntryMenu(
-                        entry.path.clone(),
-                        (78. + 26. * index as f32).min(400.),
-                    )),
+                    .on_press(Message::BeginEntryDrag(path.clone(), directory))
+                    .on_right_press(Message::EntryMenu(path.clone()))
+                    .on_exit(Message::EntryLeave(path.clone()))
+                    .on_move(move |point| {
+                        let zone = if point.y < EXPLORER_ROW_HEIGHT * 0.25 {
+                            DropZone::Above
+                        } else if directory && point.y < EXPLORER_ROW_HEIGHT * 0.75 {
+                            DropZone::Into
+                        } else if !directory && point.y < EXPLORER_ROW_HEIGHT * 0.5 {
+                            DropZone::Above
+                        } else {
+                            DropZone::Below
+                        };
+                        Message::EntryHover(path.clone(), directory, zone)
+                    })
+                    .interaction(
+                        if self.entry_drag.as_ref().is_some_and(|drag| drag.moved) {
+                            iced::mouse::Interaction::Grabbing
+                        } else {
+                            iced::mouse::Interaction::Pointer
+                        },
+                    ),
                 );
             }
         }
         let mut explorer = column![
             row![
-                editor::editor_hint(
+                mouse_area(editor::editor_hint(
                     button(
                         container(
                             row![
@@ -2817,10 +3180,16 @@ impl App {
                     )
                     .padding([5, 4])
                     .width(Fill)
-                    .style(|_, status| control_style(status, false))
+                    .style(move |_, status| control_style(
+                        status,
+                        self.drop_zone(project).is_some()
+                    ))
                     .on_press(Message::ToggleFiles),
                     runtime::display_path(project)
-                ),
+                ))
+                .on_move(move |_| Message::EntryHover(project.clone(), true, DropZone::Into))
+                .on_exit(Message::EntryLeave(project.clone()))
+                .on_right_press(Message::EntryMenu(project.clone())),
                 sidebar_button("new-file", "New file", Message::NewEntry(false)),
                 sidebar_button("new-folder", "New folder", Message::NewEntry(true)),
                 sidebar_button("refresh", "Refresh files", Message::RefreshFiles)
@@ -2829,10 +3198,26 @@ impl App {
             .align_y(iced::Center)
             .clip(true)
         ];
-        if let Some((is_dir, _, value)) = &self.new_entry {
+        let field = self
+            .rename_entry
+            .as_ref()
+            .map(|(_, value)| ("New name", value))
+            .or_else(|| {
+                self.new_entry.as_ref().map(|(directory, _, value)| {
+                    (
+                        if *directory {
+                            "Folder name"
+                        } else {
+                            "File name"
+                        },
+                        value,
+                    )
+                })
+            });
+        if let Some((placeholder, value)) = field {
             explorer = explorer.push(
                 row![
-                    text_input(if *is_dir { "Folder name" } else { "File name" }, value)
+                    text_input(placeholder, value)
                         .id("project-entry")
                         .on_input(Message::EntryName)
                         .on_submit(Message::CreateEntry),
@@ -2843,21 +3228,25 @@ impl App {
             );
         }
         let panel: Element<'_, Message> = match self.sidebar_page {
-            SidebarPage::Files => column![
-                container(explorer).padding([4, 6]),
-                container(
-                    scrollable(files)
-                        .style(scrollbar_style)
-                        .direction(scrollable::Direction::Vertical(
-                            scrollable::Scrollbar::new().width(8).scroller_width(7)
-                        ))
-                        .height(Fill)
-                )
-                .padding([0, 8])
+            SidebarPage::Files => mouse_area(
+                column![
+                    container(explorer).padding([4, 6]),
+                    container(
+                        scrollable(files)
+                            .style(scrollbar_style)
+                            .direction(scrollable::Direction::Vertical(
+                                scrollable::Scrollbar::new().width(8).scroller_width(7)
+                            ))
+                            .height(Fill)
+                    )
+                    .padding([0, 8])
+                    .height(Fill),
+                ]
+                .spacing(4)
                 .height(Fill),
-            ]
-            .spacing(4)
-            .height(Fill)
+            )
+            .on_enter(Message::ExplorerHovered(true))
+            .on_exit(Message::ExplorerHovered(false))
             .into(),
             SidebarPage::Git => {
                 let mut content = column![
@@ -3635,7 +4024,23 @@ impl App {
             Menu::Explorer => {
                 add("New file…", Message::NewEntry(false));
                 add("New folder…", Message::NewEntry(true));
-                add("Delete…", Message::DeleteEntry);
+                if let Some(path) = &self.tree.selected {
+                    if self.project.as_ref() != Some(path) {
+                        add("Rename…", Message::RenameEntry);
+                        add("Move to folder…", Message::ChooseMoveFolder);
+                        add(
+                            "Copy relative path",
+                            Message::CopyRelativePath(path.clone()),
+                        );
+                        add("Delete…  Shift+Delete", Message::DeleteEntry);
+                    }
+                    add("Copy path", Message::CopyFilePath(path.clone()));
+                    add("Collapse folders", Message::CollapseFolders);
+                    add(
+                        "Reveal in File Explorer",
+                        Message::RevealInExplorer(path.clone()),
+                    );
+                }
             }
             Menu::RuntimeTab => {
                 if let Some(tab) = self
@@ -4290,6 +4695,128 @@ mod tests {
         drop(app.update(Message::Editor(EditorCommand::Undo)));
         assert_eq!(app.active_file().unwrap().content.text(), "fn first() {}\n");
         assert!(!app.active_file().unwrap().dirty);
+    }
+
+    #[test]
+    fn explorer_rename_and_drop_keep_unsaved_tabs_and_refuse_collisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(runtime::display_path(
+            &fs::canonicalize(directory.path()).unwrap(),
+        ));
+        let source = root.join("before.txt");
+        let renamed = root.join("after.txt");
+        let destination = root.join("folder");
+        let moved = destination.join("after.txt");
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, "saved").unwrap();
+        let mut app = App::default();
+        app.project = Some(root.clone());
+        app.tree = project::Tree::open(&root).unwrap();
+        drop(app.update(Message::OpenFile(source.clone())));
+        drop(app.update(Message::Edit(
+            text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            10,
+        )));
+        let buffer = app.active_file().unwrap().content.text();
+        drop(app.update(Message::EntryMenu(source.clone())));
+        drop(app.update(Message::RenameEntry));
+        drop(app.update(Message::EntryName("after.txt".into())));
+        drop(app.update(Message::CreateEntry));
+        assert!(!source.exists());
+        assert_eq!(app.active_document.as_ref(), Some(&renamed));
+        fs::write(&moved, "existing").unwrap();
+        drop(app.update(Message::MoveEntryTo(
+            root.clone(),
+            renamed.clone(),
+            destination.clone(),
+        )));
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "existing");
+        assert!(renamed.exists());
+        fs::remove_file(&moved).unwrap();
+        drop(app.update(Message::BeginEntryDrag(renamed.clone(), false)));
+        drop(app.update(Message::PointerMoved(iced::Point::new(30., 30.))));
+        drop(app.update(Message::EntryHover(
+            destination.clone(),
+            true,
+            DropZone::Into,
+        )));
+        drop(app.update(Message::PointerReleased));
+        assert!(!renamed.exists());
+        assert_eq!(app.active_document.as_ref(), Some(&moved));
+        assert_eq!(app.active_file().unwrap().content.text(), buffer);
+        assert!(app.active_file().unwrap().dirty);
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "saved");
+        let sibling = root.join("sibling.txt");
+        fs::write(&sibling, "").unwrap();
+        drop(app.update(Message::BeginEntryDrag(moved.clone(), false)));
+        drop(app.update(Message::PointerMoved(iced::Point::new(100., 100.))));
+        drop(app.update(Message::EntryHover(sibling.clone(), false, DropZone::Above)));
+        assert_eq!(app.drop_zone(&sibling), Some(DropZone::Above));
+        drop(app.update(Message::PointerReleased));
+        assert!(!moved.exists());
+        assert_eq!(app.active_document.as_ref(), Some(&renamed));
+    }
+
+    #[test]
+    fn svg_image_source_round_trip_preserves_unsaved_buffer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("logo.SVG");
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#;
+        fs::write(&path, original).unwrap();
+        let mut app = App::default();
+        drop(app.update(Message::OpenFile(path.clone())));
+        assert!(matches!(
+            app.active_file().unwrap().preview,
+            Some(preview::Preview::Svg(_))
+        ));
+        drop(app.update(Message::SvgSource));
+        drop(app.update(Message::Edit(
+            text_editor::Action::Edit(text_editor::Edit::Insert(' ')),
+            10,
+        )));
+        let edited = app.active_file().unwrap().content.text();
+        let id = app.active_file().unwrap().id;
+        assert!(app.active_file().unwrap().dirty);
+        drop(app.update(Message::SvgImage));
+        assert!(matches!(
+            app.active_file().unwrap().preview,
+            Some(preview::Preview::Svg(_))
+        ));
+        drop(app.update(Message::SvgSource));
+        let file = app.active_file().unwrap();
+        assert!(file.preview.is_none() && file.dirty);
+        assert_eq!(file.id, id);
+        assert_eq!(file.content.text(), edited);
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn unknown_file_can_switch_between_paged_hex_and_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sample.unknown");
+        fs::write(&path, [0xff; 5000]).unwrap();
+        let mut app = App::default();
+        drop(app.update(Message::OpenFile(path)));
+        drop(app.update(Message::PreviewPage(true)));
+        assert_eq!(
+            app.active_file()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .page_mode(),
+            Some((4096, false))
+        );
+        drop(app.update(Message::TogglePreviewEncoding));
+        assert_eq!(
+            app.active_file()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .page_mode(),
+            Some((4096, true))
+        );
     }
 
     #[test]

@@ -2158,6 +2158,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "url",
+ "usvg",
  "windows-sys 0.61.2",
 ]
 
