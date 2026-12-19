@@ -123,8 +123,11 @@ try {
 $setup = Join-Path $output "Kestrel_${version}_x64-setup.exe"
 $notices = Join-Path $output 'THIRD-PARTY-LICENSE.txt'
 $licenseSources = [ordered]@{
-    'Distribution notices' = 'THIRD-PARTY-LICENSE.txt'
+    'Kestrel' = 'LICENSE'
+    'Project and third-party notices' = 'NOTICE'
     'Herdr' = 'herdr/LICENSE'
+    'Portable PTY' = 'herdr/vendor/portable-pty/LICENSE.md'
+    'LRU' = 'vendor/lru/LICENSE'
     'Ghostty VT' = 'herdr/vendor/libghostty-vt/LICENSE'
     'Iced Terminal' = 'vendor/iced_term/LICENSE'
     'Material Icons' = 'assets/fonts/LICENSE'

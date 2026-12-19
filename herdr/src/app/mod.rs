@@ -1,3 +1,4 @@
+// Modified by the Kestrel project for its embedded Herdr runtime.
 //! Application orchestration.
 //!
 //! - `state.rs` — AppState, Mode, and pure data structs

@@ -1,3 +1,4 @@
+// Modified by the Kestrel project for its embedded Herdr runtime.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 
 const requests: unknown[] = [];

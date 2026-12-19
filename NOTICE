@@ -1,0 +1,20 @@
+Kestrel
+
+Aryan Kaul (@RajmaPlAyZ) is the sole owner of the official Kestrel project
+and repository. He controls its roadmap, merge decisions and official
+releases. The MIT License in LICENSE covers Kestrel's original code and
+documentation. Contributors retain rights in their respective work unless
+separately assigned. Third-party components retain their own licenses.
+
+Embedded Herdr runtime
+
+Kestrel builds and embeds a modified copy of Herdr 0.9.5, an open-source
+terminal workspace manager from https://github.com/herdrdev/herdr.
+Herdr remains the work of its respective copyright holders and is distributed
+under the Apache License, Version 2.0. See herdr/LICENSE in the source tree
+and the Herdr section of THIRD-PARTY-LICENSE.txt in Windows distributions.
+
+Kestrel's changes include embedded startup diagnostics, mouse wheel routing,
+a local dependency override and lockfile updates, and OpenCode test changes.
+The herdr/vendor directory contains additional third-party components
+governed by their respective licenses. No upstream endorsement is implied.

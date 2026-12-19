@@ -4,7 +4,7 @@
 # Kestrel
 
 **A native Windows workbench built with [Iced](https://github.com/iced-rs/iced) and WGPU.**  
-*Embeds the [Herdr](https://github.com/RajmaPlAyZ/herdr) Runtime and launches an isolated agent session the moment a project opens.*
+*Embeds the [Herdr](https://github.com/herdrdev/herdr) Runtime and launches an isolated agent session the moment a project opens.*
 
 <p>
   <a href="https://kestrel-omega-lac.doccupine.app/">
@@ -141,7 +141,7 @@ The verification suite executes:
 | :--- | :--- | :--- |
 | **UI & Rendering** | **Iced 0.14** + **WGPU** | Hardware-accelerated native desktop UI |
 | **Terminal Emulation** | **iced_term** *(vendored)* | Alacritty terminal engine over Windows ConPTY (`MIT`) |
-| **Agent Multiplexer** | **Herdr** *(embedded)* | Source-compiled multiplexed agent Runtime |
+| **Agent Multiplexer** | **Herdr** *(embedded)* | [Apache-2.0](herdr/LICENSE), modified for Kestrel |
 | **UI & File Iconography** | **Material Icons** & **JetBrains UI SVGs** | Bundled icon font and file-type icons (`Apache 2.0`) |
 
 </div>
@@ -164,3 +164,9 @@ The verification suite executes:
     <img src="https://img.shields.io/badge/Explore_Full_Documentation_%E2%86%92-kestrel--omega--lac.doccupine.app-0284C7?style=for-the-badge" alt="Explore Full Documentation" />
   </a>
 </div>
+
+## Ownership and licensing
+
+[Aryan Kaul (@RajmaPlAyZ)](https://github.com/RajmaPlAyZ) is the sole owner of the official Kestrel project and repository. Contributors receive credit for their work and retain their applicable copyrights. See [contribution terms](CONTRIBUTING.md).
+
+Kestrel’s original code and documentation use the [MIT License](LICENSE). Kestrel builds and embeds a modified version of [Herdr](https://github.com/herdrdev/herdr) under [Apache 2.0](herdr/LICENSE). The [project notice](NOTICE) describes the modifications and third-party attribution.

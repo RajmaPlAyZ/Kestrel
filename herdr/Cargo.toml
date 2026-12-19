@@ -1,3 +1,4 @@
+# Modified by the Kestrel project for its embedded Herdr runtime.
 [package]
 name = "herdr"
 version = "0.9.5"

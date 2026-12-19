@@ -1,3 +1,4 @@
+// Modified by the Kestrel project for its embedded Herdr runtime.
 use super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 

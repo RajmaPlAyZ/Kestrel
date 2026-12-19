@@ -1,3 +1,4 @@
+// Modified by the Kestrel project for its embedded Herdr runtime.
 use bytes::Bytes;
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 
