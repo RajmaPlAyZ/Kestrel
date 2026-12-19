@@ -15,6 +15,8 @@
   <img src="https://img.shields.io/badge/Renderer-WGPU-0F172A?style=for-the-badge&logo=webgpu&logoColor=38BDF8" alt="WGPU" />
 </p>
 
+[Download for Windows x64](https://github.com/RajmaPlAyZ/Kestrel/releases/latest) · [Release notes](RELEASE.md)
+
 <br />
 
 <a href="https://youtu.be/EelVyxJhD38" title="Watch the Kestrel Walkthrough">
