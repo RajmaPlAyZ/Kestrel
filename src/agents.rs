@@ -351,6 +351,26 @@ impl Launch {
             )
         })?;
         let mut args = self.args;
+        // The Store app ships the CLI without the separate daemon package.
+        if path.ends_with(r"app/resources/codex.exe")
+            && path.components().any(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .starts_with("OpenAI.Codex_")
+            })
+            && !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--no-daemon" | "login" | "--remote"))
+        {
+            use crate::process::CommandOutput;
+            if Command::new(&path)
+                .arg("--help")
+                .bounded_output(std::time::Duration::from_secs(2))
+                .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-daemon"))
+            {
+                args.insert(0, "--no-daemon".into());
+            }
+        }
         if args.iter().any(|arg| {
             arg.chars()
                 .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))

@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-native"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 authors = ["Kestrel Team"]
 license = "MIT"
@@ -8,7 +8,14 @@ description = "Kestrel Native Preview - Terminal and AI Agent Platform"
 default-run = "kestrel-native"
 
 [dependencies]
-iced = { version = "0.14", default-features = false, features = ["wgpu", "image", "svg", "tokio", "highlighter", "lazy"] }
+ignore = "0.4.24"
+reqwest = { version = "0.12.28", default-features = false, features = ["native-tls","json","stream"] }
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
+uuid = {version = "1",features = ["v4"]}
+getrandom = "0.4"
+open = "5"
+
+iced = { version = "0.14", default-features = false, features = ["wgpu", "image", "svg", "tokio", "highlighter", "lazy", "markdown"] }
 iced_term = { path = "vendor/iced_term" }
 image = { version = "0.25.10", default-features = false }
 usvg = { version = "0.45.1", default-features = false }
@@ -17,7 +24,7 @@ notify = { version = "8.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt","net","io-util","time"] }
 tree-sitter = "0.26"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
@@ -30,7 +37,7 @@ base64 = "0.22"
 url = "2"
 portable-pty = "0.9"
 sha2 = "0.10"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem"] }
 
 [patch.crates-io]
 lru = { path = "vendor/lru" }

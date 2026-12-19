@@ -66,6 +66,22 @@
 
 ---
 
+## ChatGPT and OpenRouter
+
+Open **Chat** in the activity rail. With a project open it replaces Explorer. Without a project it occupies the whole workspace.
+
+Choose **Continue with ChatGPT** and approve Kestrel in the system browser. This uses [OpenAI’s open-source OAuth flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) and requires an eligible plan and inference permission. No CLI or API key is needed. Windows DPAPI protects the saved registration and rotating credentials in `%LOCALAPPDATA%\Kestrel\ChatGPT`. Sign out to revoke and remove the session. The registration remains available for later sign-in.
+
+- Pick a model available to your account. Enter sends, Shift+Enter adds a line. Stop cancels streaming. Copy copies the Markdown source.
+- **File** selects multiple files, up to 20 MiB total per message. **Editor** attaches selected text or the active text buffer, including unsaved edits. Review names and remove sensitive files before sending. Model and service limits apply to file types and context size.
+- Choose **OpenRouter** and **Continue with OpenRouter** to authorize Kestrel through [OAuth with PKCE](https://openrouter.ai/docs/guides/overview/auth/oauth). Windows DPAPI protects the key. Paid models use your OpenRouter balance. Signing out removes the local key. You can revoke it in [OpenRouter settings](https://openrouter.ai/settings/keys).
+- **New** starts a fresh chat in the selected workspace. Open **History** in the sidebar or **Recent chats** in full screen to resume. Use the expand icon to switch layouts.
+- Search chats by title or message. Open the three-dot menu beside a chat to rename, pin, unpin or delete it. Confirming deletion removes the local conversation. Quick actions prepare editable prompts. Attach the relevant files before sending.
+- Kestrel encrypts prompts, replies, workspace paths and attachment names locally per ChatGPT registration or OpenRouter key. A new OpenRouter key starts separate history. Drafts and attachment bytes stay in memory. Reattach files after reopening a saved conversation. Follow-ups send conversation context and in-memory attachments to the provider.
+- **Share code from workspace** is on by default when a workspace is selected. Sending a prompt without manual attachments shares up to eight source excerpts (8 KiB each, 32 KiB total) with your selected provider. Kestrel prioritizes the active selection or editor buffer, filenames mentioned in your prompt and common entry points. It scans a limited set of files, skips hidden and ignored paths and filters common secret filenames. These filters cannot catch every secret. Turn sharing off before sending sensitive code.
+- The switch applies to fresh excerpts. Earlier messages and manual attachments still travel with follow-up prompts. Automatic excerpts are not stored in local chat history. Attach files manually to control exactly which new files you send. **Attach list** shares relative filenames only.
+- Chat cannot access existing ChatGPT web conversations, execute commands or edit your files. Terminal agents remain available separately.
+
 ## Windows setup options
 
 The EXE installer offers **Add Kestrel to PATH (current user)** and **Add Open with Kestrel to Explorer** as independent choices. Open a new terminal after setup and use `kestrel .` to open the current folder. You can also pass a quoted folder or file path. In Explorer, right-click a folder or its background and choose **Open with Kestrel**. On Windows 11 this can appear under **Show more options**.

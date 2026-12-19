@@ -194,6 +194,10 @@ static RAIL: LazyLock<HashMap<&'static str, iced::widget::svg::Handle>> = LazyLo
             r#"<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/>"#,
         ),
         (
+            "chat",
+            r#"<path d="M6 3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H9l-6 3V6a3 3 0 0 1 3-3ZM8 9h8m-8 5h5"/>"#,
+        ),
+        (
             "files",
             r#"<rect x="5" y="5" width="12" height="16" rx="2"/><path d="m9 5 1-3h9l3 4-3 13h-2M10 2l-1 3"/>"#,
         ),

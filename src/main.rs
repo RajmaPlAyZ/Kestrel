@@ -2,6 +2,7 @@
 
 mod agents;
 mod changes;
+mod chat;
 mod diagnostics;
 mod editor;
 mod file_safety;
@@ -34,6 +35,7 @@ const RUNTIME: &[u8] = include_bytes!(env!("KESTREL_EMBEDDED_RUNTIME"));
 const LOGO: &[u8] = include_bytes!("../assets/kestrel.png");
 const MONO: Font = Font::with_name("Cascadia Mono");
 
+// Function To Configure GPU Acceleration Across Devices - DO NOT CHANGE THIS !.
 fn configure_graphics_backend() {
     // Iced's wgpu compositor defaults to `Backends::all()`, which initializes WGL and can
     // crash in `atio6axx.dll` during `ChoosePixelFormat` on AMD OpenGL drivers.
@@ -91,6 +93,7 @@ enum Layout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SidebarPage {
+    Chat,
     #[default]
     Files,
     Git,
@@ -150,6 +153,7 @@ enum ResizeTarget {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Chat(chat::Action),
     MascotTick(Instant),
     BeginResize(ResizeTarget),
     PointerMoved(iced::Point),
@@ -336,6 +340,7 @@ struct App {
     home: bool,
     mascot: home::Mascot,
     sidebar: bool,
+    chat: chat::State,
     sidebar_page: SidebarPage,
     git_status: Option<Result<git::Status, String>>,
     git_polling: bool,
@@ -419,6 +424,7 @@ impl Default for App {
             home: true,
             mascot: home::Mascot::default(),
             sidebar: true,
+            chat: chat::State::default(),
             sidebar_page: SidebarPage::Files,
             git_status: None,
             git_polling: false,
@@ -633,6 +639,7 @@ impl App {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Chat(action) => return self.update_chat(action),
             Message::MascotTick(now) => self.mascot.advance(now),
             Message::BeginResize(target) => {
                 let start = match target {
@@ -668,8 +675,13 @@ impl App {
                     let delta = point - origin;
                     match target {
                         ResizeTarget::Sidebar => {
+                            let (min, max) = if self.sidebar_page == SidebarPage::Chat {
+                                (280., 800.)
+                            } else {
+                                (180., 500.)
+                            };
                             self.sidebar_width = (start.width + delta.x)
-                                .clamp(180., (self.window_size.width - 348.).clamp(180., 500.))
+                                .clamp(min, (self.window_size.width - 348.).clamp(min, max))
                         }
                         ResizeTarget::Split { vertical, span } => {
                             let value = resize_fraction(
@@ -1034,16 +1046,34 @@ impl App {
                     self.tree.selected = Some(path);
                     self.editor_focus = false;
                     self.sidebar = true;
+                    self.leave_chat();
                     self.sidebar_page = SidebarPage::Files;
                 }
             }
             Message::SidebarPage(page) => {
-                if self.project.is_none() {
+                if page == SidebarPage::Chat {
+                    self.editor_focus = false;
+                    self.menu = None;
+                    self.clone_form = None;
+                    if self.sidebar_page != page {
+                        self.chat.files_width = Some(self.sidebar_width);
+                        self.sidebar_width = self
+                            .chat
+                            .width
+                            .min((self.window_size.width - 348.).max(280.));
+                    }
+                } else if self.project.is_none() {
                     return Task::none();
+                }
+                if page != SidebarPage::Chat {
+                    self.leave_chat();
                 }
                 self.sidebar = true;
                 self.home = false;
                 self.sidebar_page = page;
+                if page == SidebarPage::Chat {
+                    return self.update_chat(chat::Action::Open);
+                }
                 if page == SidebarPage::Git {
                     self.git_due = Instant::now();
                     return self.update(Message::Tick);
@@ -1285,6 +1315,9 @@ impl App {
                     }
                 }
             }
+            Message::Sidebar if self.project.is_none() && !self.home => {
+                return self.update(Message::Home);
+            }
             Message::Sidebar => {
                 self.sidebar = !self.sidebar;
                 self.menu = None;
@@ -1353,16 +1386,21 @@ impl App {
             }
             Message::WindowResized(id, size) => {
                 self.window_size = size;
-                self.sidebar_width = self.sidebar_width.min((size.width - 348.).max(180.));
+                let min = if self.sidebar_page == SidebarPage::Chat {
+                    280.
+                } else {
+                    180.
+                };
+                self.sidebar_width = self.sidebar_width.min((size.width - 348.).max(min));
                 return iced::window::is_maximized(id).map(Message::WindowMaximized);
             }
             Message::WindowMaximized(value) => self.maximized = value,
             Message::WindowClose(id) => {
-                if self.documents.iter().any(|file| file.dirty) {
+                if self.chat.has_drafts() || self.documents.iter().any(|file| file.dirty) {
                     return Task::perform(
                         discard_dialog(
                             "Close Kestrel",
-                            "Discard all unsaved edits and close Kestrel?",
+                            "Discard unsaved edits and chat drafts and close Kestrel?",
                         ),
                         move |confirmed| Message::WindowCloseConfirmed(id, confirmed),
                     );
@@ -1378,6 +1416,7 @@ impl App {
                 if confirmed {
                     self.documents.clear();
                     self.active_document = None;
+                    self.chat.reset_sessions();
                     return self.update(Message::Project(Some(path)));
                 }
             }
@@ -1392,11 +1431,11 @@ impl App {
                     }
                 };
                 if self.project.as_ref() != Some(&path) {
-                    if self.documents.iter().any(|file| file.dirty) {
+                    if self.chat.has_drafts() || self.documents.iter().any(|file| file.dirty) {
                         return Task::perform(
                             discard_dialog(
                                 "Switch project",
-                                "Discard unsaved edits in the current project?",
+                                "Discard unsaved edits and chat drafts and switch projects?",
                             ),
                             move |confirmed| Message::ProjectConfirmed(path.clone(), confirmed),
                         );
@@ -1408,6 +1447,8 @@ impl App {
                             return Task::none();
                         }
                     };
+                    self.leave_chat();
+                    self.chat.reset_sessions();
                     self.terminals.clear();
                     self.active = None;
                     self.inventory = None;
@@ -2510,12 +2551,14 @@ impl App {
             })
             .height(34)
             .width(Fill)
-            .style(move |_| page_chrome(self.home)),
+            .style(move |_| page_chrome(self.home || self.full_chat())),
         )
         .on_press(Message::WindowAction(WindowAction::Drag))
         .on_double_click(Message::WindowAction(WindowAction::Maximize));
         let body = if self.home {
             self.home_view()
+        } else if self.full_chat() {
+            self.chat_view(true)
         } else {
             self.workbench()
         };
@@ -2529,8 +2572,8 @@ impl App {
                     .style(|_| chrome(palette::SIDEBAR)),
             );
         }
-        let frame = resize_frame(frame.into(), self.maximized, self.home);
-        let frame: Element<'_, Message> = if self.home {
+        let frame = resize_frame(frame.into(), self.maximized, self.home || self.full_chat());
+        let frame: Element<'_, Message> = if self.home || self.full_chat() {
             stack![frame]
                 .push_under(self.home_background())
                 .width(Fill)
@@ -2748,6 +2791,7 @@ impl App {
             .align_x(iced::Center);
         for (page, glyph, label) in [
             (SidebarPage::Files, "files", "Files"),
+            (SidebarPage::Chat, "chat", "Chat"),
             (SidebarPage::Changes, "changes", "Changes"),
             (SidebarPage::Git, "git", "Git"),
             (SidebarPage::Runtime, "runtime", "Runtime"),
@@ -2764,7 +2808,8 @@ impl App {
                 glyph,
                 label,
                 !self.home && self.sidebar && self.sidebar_page == page,
-                self.project.as_ref().map(|_| Message::SidebarPage(page)),
+                (page == SidebarPage::Chat || self.project.is_some())
+                    .then_some(Message::SidebarPage(page)),
             ));
         }
         items = items.push(space::vertical()).push(control(
@@ -2779,7 +2824,7 @@ impl App {
             .width(48)
             .height(Fill)
             .padding([7, 7])
-            .style(move |_| page_chrome(self.home))
+            .style(move |_| page_chrome(self.home || self.full_chat()))
             .into()
     }
 
@@ -3264,6 +3309,7 @@ impl App {
             );
         }
         let panel: Element<'_, Message> = match self.sidebar_page {
+            SidebarPage::Chat => self.chat_view(false),
             SidebarPage::Files => mouse_area(
                 column![
                     container(explorer).padding([4, 6]),
