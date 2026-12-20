@@ -54,7 +54,6 @@ const PRESETS: &[(&str, &str, &str)] = &[
     ("codex", "Codex", "codex"),
     ("opencode", "OpenCode", "opencode"),
     ("claude", "Claude", "claude"),
-    ("gemini", "Gemini", "gemini"),
     ("antigravity-cli", "Antigravity", "antigravity-cli"),
 ];
 
@@ -174,7 +173,7 @@ impl Settings {
         self.launcher(id).is_some_and(|l| {
             l.executable.eq_ignore_ascii_case(id)
                 || l.executable.eq_ignore_ascii_case(&format!("{id}.exe"))
-        }) && matches!(id, "claude" | "codex" | "opencode" | "gemini")
+        }) && matches!(id, "claude" | "codex" | "opencode")
     }
 
     pub fn launchers(&self) -> Vec<(String, String)> {
@@ -193,7 +192,7 @@ impl Settings {
                 self.preferences
                     .agents
                     .iter()
-                    .filter(|item| preset(&item.id).is_none())
+                    .filter(|item| item.id != "gemini" && preset(&item.id).is_none())
                     .map(|item| (item.id.clone(), item.name.clone())),
             )
             .collect()

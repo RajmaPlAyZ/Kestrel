@@ -6,15 +6,23 @@ use std::sync::{
 };
 
 mod protocol;
-const CLI: [&str; 6] = ["codex", "claude", "gemini", "agy", "opencode", "kiro-cli"];
-const NAMES: [&str; CLI.len()] = [
-    "Codex",
-    "Claude",
-    "Gemini",
-    "Antigravity",
-    "OpenCode",
-    "Kiro CLI",
-];
+use iced::widget::operation::{RelativeOffset, snap_to, snap_to_end};
+
+const FEED: &str = "team-feed";
+const INVALID_TASK: &str = "Enter a task of up to 6000 bytes.";
+const NO_REVIEWER: &str = "Select a reviewer.";
+
+fn valid_task(task: &str) -> bool {
+    let task = task.trim();
+    !task.is_empty()
+        && task.len() <= 6000
+        && !task
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+}
+
+const CLI: [&str; 5] = ["codex", "claude", "agy", "opencode", "kiro-cli"];
+const NAMES: [&str; CLI.len()] = ["Codex", "Claude", "Antigravity", "OpenCode", "Kiro CLI"];
 
 fn installed(found: &[agents::DetectedAgent], i: usize) -> Option<&PathBuf> {
     let cli = CLI.get(i)?;
@@ -37,6 +45,7 @@ pub(super) struct Team {
     reviewers: [bool; CLI.len()],
     task: String,
     bus: Vec<Report>,
+    round_start: usize,
     cancel: Arc<AtomicBool>,
     error: String,
 }
@@ -71,6 +80,9 @@ pub(crate) enum Event {
     Collect(usize),
     Stop,
     Clear,
+    Reuse,
+    Agents,
+    Latest,
     Finished(Arc<AtomicBool>, usize, Result<String, String>),
 }
 fn msg(e: Event) -> Message {
@@ -84,7 +96,7 @@ impl Team {
         self.running() || !self.draft.text().trim().is_empty()
     }
     fn reports(&self, review: bool) -> String {
-        self.bus
+        self.bus[self.round_start..]
             .iter()
             .rev()
             .take_while(|r| r.review == review)
@@ -95,11 +107,31 @@ impl Team {
             .collect::<Vec<_>>()
             .join("\n")
     }
+    fn has_reviews(&self) -> bool {
+        self.bus[self.round_start..]
+            .iter()
+            .any(|r| r.review && matches!(r.result, Some(Ok(_))))
+    }
+
+    fn review_source(&self) -> Option<&Report> {
+        if self.running() || self.has_reviews() {
+            return None;
+        }
+        self.bus
+            .iter()
+            .rev()
+            .find(|r| !r.review)
+            .filter(|r| matches!(r.result, Some(Ok(_))))
+    }
+
     fn finish(&mut self, run: &Arc<AtomicBool>, slot: usize, result: Result<String, String>) {
         if Arc::ptr_eq(&self.cancel, run)
             && let Some(r) = self.bus.get_mut(slot)
             && r.result.is_none()
         {
+            if r.review && result.is_err() {
+                self.reviewers[r.agent] = false;
+            }
             r.result = Some(result)
         }
     }
@@ -145,6 +177,8 @@ impl App {
         use self::Event::*;
         let team = &mut self.chat.team;
         match event {
+            Agents => return snap_to(FEED, RelativeOffset::START),
+            Latest => return snap_to_end(FEED),
             Toggle => {
                 team.open = !team.open;
                 self.refresh_team()
@@ -169,10 +203,13 @@ impl App {
                     return iced::clipboard::write(r.prompt.clone());
                 }
             }
-            Manual(slot) | Collect(slot) if !team.running() => {
+            Manual(slot) | Collect(slot) if !team.running() && slot >= team.round_start => {
                 let Some(r) = team.bus.get(slot) else {
                     return Task::none();
                 };
+                if !matches!(r.result, Some(Err(_))) {
+                    return Task::none();
+                }
                 let (i, tag, pane) = (r.agent, r.tag.clone(), r.pane.clone());
                 let Some(root) = self.project.clone() else {
                     return Task::none();
@@ -191,6 +228,7 @@ impl App {
                 let team = &mut self.chat.team;
                 team.cancel = Arc::new(AtomicBool::new(false));
                 let run = team.cancel.clone();
+                team.error.clear();
                 team.bus[slot].result = None;
                 team.bus[slot].progress = Arc::default();
                 team.bus[slot].progress.mark(if pane.is_some() {
@@ -239,12 +277,24 @@ impl App {
                 }
             }
             _ if team.running() => {}
-            Clear => {
+            Clear | Reuse => {
+                let draft = if matches!(event, Reuse) {
+                    text_editor::Content::with_text(&team.task)
+                } else {
+                    text_editor::Content::new()
+                };
                 *team = Team::default();
+                team.draft = draft;
                 team.open = true;
-                self.refresh_team()
+                self.refresh_team();
+                return snap_to(FEED, RelativeOffset::START);
             }
-            Edit(e) if team.bus.is_empty() => team.draft.perform(e),
+            Edit(e) if team.bus.is_empty() => {
+                team.draft.perform(e);
+                if team.error == INVALID_TASK && valid_task(&team.draft.text()) {
+                    team.error.clear();
+                }
+            }
             Lead(i) if team.bus.is_empty() && installed(&self.discovered_agents, i).is_some() => {
                 team.lead = i;
                 team.reviewers[i] = false
@@ -252,20 +302,18 @@ impl App {
             Reviewer(i, on)
                 if installed(&self.discovered_agents, i).is_some() && i != team.lead =>
             {
-                team.reviewers[i] = on
+                team.reviewers[i] = on;
+                if on && team.error == NO_REVIEWER {
+                    team.error.clear();
+                }
             }
             Start | Review | Revise => {
                 let review = matches!(event, Review);
                 let (task, instruction) = match event {
                     Start if team.bus.is_empty() => {
                         let task = team.draft.text().trim().to_string();
-                        if task.is_empty()
-                            || task.len() > 6000
-                            || task
-                                .chars()
-                                .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-                        {
-                            team.error = "Enter a task of up to 6000 bytes.".into();
+                        if !valid_task(&task) {
+                            team.error = INVALID_TASK.into();
                             return Task::none();
                         }
                         (
@@ -276,12 +324,22 @@ impl App {
                         )
                     }
                     Review | Revise => {
-                        let input = team.reports(!review);
+                        let input = if review {
+                            let Some(lead) = team.review_source() else {
+                                return Task::none();
+                            };
+                            let Some(Ok(report)) = &lead.result else {
+                                return Task::none();
+                            };
+                            format!("{}: {report}", NAMES[lead.agent])
+                        } else {
+                            team.reports(true)
+                        };
                         if input.is_empty() {
                             return Task::none();
                         }
                         let role = if review {
-                            "Review only. Do not edit, commit or push. Check correctness and missing tests."
+                            "Review only. Do not edit, commit or push. Focus on the reported changes, correctness and missing tests. Limit inspection to relevant files. Avoid long commands. Return your report promptly even if some checks are incomplete."
                         } else {
                             "Address valid review findings, test and leave changes uncommitted."
                         };
@@ -305,8 +363,8 @@ impl App {
                     })
                     .collect();
                 if targets.is_empty() {
-                    team.error = "Select a reviewer.".into();
-                    return Task::none();
+                    team.error = NO_REVIEWER.into();
+                    return snap_to(FEED, RelativeOffset::START);
                 }
                 let Some(root) = self.project.clone() else {
                     return Task::none();
@@ -322,6 +380,7 @@ impl App {
                 team.draft = text_editor::Content::new();
                 team.error.clear();
                 team.cancel = Arc::new(AtomicBool::new(false));
+                team.round_start = team.bus.len();
                 let mut jobs = vec![];
                 for agent in targets {
                     let path = installed(&self.discovered_agents, agent).unwrap().clone();
@@ -337,14 +396,14 @@ impl App {
                         prompt: prompt.clone(),
                         tag: tag.clone(),
                         pane: None,
-                        progress: Arc::default(),
+                        progress: Arc::new(protocol::Progress::for_task(review)),
                     });
-                    if matches!(CLI[agent], "gemini" | "claude")
+                    if CLI[agent] == "claude"
                         || !path
                             .extension()
                             .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
                     {
-                        team.bus[slot].result=Some(Err("Manual handoff. Open Runtime and complete any trust or sign-in steps yourself. Copy and paste the task at the agent prompt.".into()));
+                        team.bus[slot].result=Some(Err("Manual handoff required. Copy the task and open Runtime. Handle sign-in and trust yourself. Paste only at an empty agent prompt, then collect the completed report here.".into()));
                         continue;
                     }
                     let run = team.cancel.clone();
@@ -367,6 +426,7 @@ impl App {
                         move |r| msg(Finished(run.clone(), slot, r)),
                     ))
                 }
+                jobs.push(snap_to_end(FEED));
                 return Task::batch(jobs);
             }
             _ => {}
@@ -398,9 +458,10 @@ impl App {
             icon_button("refresh", "Scan installed agents", Message::ScanAgents)
         ]
         .align_y(iced::Center);
-        let mut body = column![header].spacing(14).padding(14).width(Fill);
+        let mut body = column![].spacing(14).padding(14).width(Fill);
         let Some(root) = &self.project else {
             return body
+                .push(header)
                 .push(quiet("Open project", Message::OpenProject))
                 .into();
         };
@@ -445,7 +506,7 @@ impl App {
             let mut line = row![
                 iced::widget::tooltip(
                     text(
-                        if matches!(CLI[i], "claude" | "gemini")
+                        if CLI[i] == "claude"
                             || !path
                                 .extension()
                                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
@@ -483,6 +544,12 @@ impl App {
             body = body.push(line)
         }
         for a in &self.discovered_agents {
+            if a.path
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("gemini"))
+            {
+                continue;
+            }
             if !(0..CLI.len()).any(|i| installed(&self.discovered_agents, i) == Some(&a.path)) {
                 body = body.push(text(format!("{} · Terminal only", a.name)).size(13))
             }
@@ -495,6 +562,15 @@ impl App {
             }))
         }
         body = body.push(text("Run only in projects you trust. CLIs use their own accounts and permissions. Reviewers receive the task and lead report. Review-only is an instruction, not a sandbox.").size(12).color(color(palette::SECONDARY)));
+        if t.bus.last().is_some_and(|r| r.review) && t.review_source().is_some() {
+            body = body.push(
+                text(
+                    "No review completed. Select another reviewer above to reuse the lead report.",
+                )
+                .size(13)
+                .color(color(palette::ACCENT)),
+            );
+        }
         for (slot, r) in t.bus.iter().enumerate() {
             let title = format!(
                 "{}  /  {}",
@@ -521,7 +597,7 @@ impl App {
                 .width(Fill)
                 .style(|_| surface(palette::PANEL).border(iced::border::rounded(12))),
             );
-            if matches!(r.result, Some(Err(_))) && !t.running() {
+            if slot >= t.round_start && matches!(r.result, Some(Err(_))) && !t.running() {
                 body = body.push(row![
                     quiet("Copy task", msg(CopyTask(slot))),
                     if r.pane.is_some() {
@@ -532,41 +608,55 @@ impl App {
                 ])
             }
         }
+        let mut footer = column![].spacing(6).padding([8, 12]).width(Fill);
         if !t.error.is_empty() {
-            body = body.push(text(&t.error).size(13).color(color(0xffbdab)))
+            footer = footer.push(text(&t.error).size(13).color(color(0xffbdab)))
         }
-        if t.running() {
-            body = body.push(quiet("Stop tracking", msg(Stop)))
+        let action = if t.running() {
+            Some(("Stop tracking", Stop))
+        } else if t.bus.is_empty() {
+            installed(&self.discovered_agents, t.lead).map(|_| ("Run lead", Start))
+        } else if t.has_reviews() {
+            Some(("Send reviews to lead", Revise))
+        } else if t.bus.last().is_some_and(|r| r.review) && t.review_source().is_some() {
+            Some(("Share with selected reviewers", Review))
+        } else if t.review_source().is_some() {
+            Some(("Share report for review", Review))
         } else {
-            let action = if t.bus.is_empty() {
-                installed(&self.discovered_agents, t.lead)
-                    .is_some()
-                    .then_some(("Run lead", Start))
-            } else if !t.reports(false).is_empty() {
-                Some(("Share report for review", Review))
-            } else if !t.reports(true).is_empty() {
-                Some(("Send reviews to lead", Revise))
-            } else {
-                None
-            };
-            if let Some((label, event)) = action {
-                body = body.push(
-                    quiet(label, msg(event))
-                        .padding(10)
-                        .style(|_, st| control_style(st, true)),
-                )
-            }
-            if !t.bus.is_empty() {
-                body = body.push(quiet("New task", msg(Clear)))
+            Some(("Edit task or change lead", Reuse))
+        };
+        if let Some((label, event)) = action {
+            footer = footer.push(
+                quiet(label, msg(event))
+                    .width(Fill)
+                    .padding(9)
+                    .style(|_, st| control_style(st, true)),
+            );
+        }
+        let mut links = row![].align_y(iced::Center);
+        if !t.bus.is_empty() {
+            links = links
+                .push(quiet("Agents", msg(Agents)))
+                .push(quiet("Latest", msg(Latest)));
+            if !t.running() {
+                links = links.push(quiet("New task", msg(Clear)));
             }
         }
-        body = body.push(icon_label("terminal", "Show Runtime", msg(Runtime)));
+        footer = footer.push(links.push(space::horizontal()).push(if t.bus.is_empty() {
+            Element::from(icon_label("terminal", "Show Runtime", msg(Runtime)))
+        } else {
+            icon_button("terminal", "Show Runtime", msg(Runtime))
+        }));
         container(
-            container(scrollable(body).height(Fill).style(scrollbar_style)).max_width(if full {
-                760.
-            } else {
-                self.sidebar_width
-            }),
+            column![
+                container(header).padding([8, 12]),
+                scrollable(body)
+                    .id(FEED)
+                    .height(Fill)
+                    .style(scrollbar_style),
+                container(footer).style(|_| surface(palette::PANEL))
+            ]
+            .max_width(if full { 760. } else { self.sidebar_width }),
         )
         .center_x(Fill)
         .height(Fill)
@@ -587,6 +677,84 @@ mod tests {
         assert!(extract("BEGINabc\npartial", "abc").is_err());
         assert!(extract("BEGINother previous ENDother", "abc").is_err());
         assert!(extract("BEGINabc\u{1b}ENDabc", "abc").is_err());
+    }
+
+    #[test]
+    fn draft_error_clears_only_after_a_valid_edit() {
+        let mut app = App::default();
+        drop(app.update_team(Event::Start));
+        assert_eq!(app.chat.team.error, INVALID_TASK);
+        for ch in [' ', 'x'] {
+            drop(app.update_team(Event::Edit(text_editor::Action::Edit(
+                text_editor::Edit::Insert(ch),
+            ))));
+            assert_eq!(app.chat.team.error.is_empty(), ch == 'x');
+        }
+        assert!(!valid_task(&"é".repeat(3001)));
+        assert!(!valid_task("a\u{1b}b"));
+        assert!(valid_task(&"a".repeat(6000)));
+        assert!(app.chat.team.bus.is_empty());
+    }
+
+    #[test]
+    fn failed_lead_restores_draft_without_dispatching() {
+        let mut app = App::default();
+        let t = &mut app.chat.team;
+        t.task = "synthetic".to_owned();
+        t.bus.push(Report {
+            agent: 4,
+            result: Some(Err("limit".into())),
+            ..Default::default()
+        });
+        let old = t.cancel.clone();
+        drop(app.update_team(Event::Reuse));
+        assert!(old.load(Ordering::Acquire));
+        assert_eq!(app.chat.team.draft.text().trim(), "synthetic");
+        assert!(app.chat.team.bus.is_empty() && app.runtime.is_none());
+    }
+
+    #[test]
+    fn failed_review_allows_a_new_reviewer_without_rerunning_lead() {
+        let mut app = App {
+            project: Some(PathBuf::from("test")),
+            ..Default::default()
+        };
+        app.discovered_agents.push(agents::DetectedAgent {
+            id: "claude".into(),
+            name: "Claude".into(),
+            command: "claude".into(),
+            path: PathBuf::from(r"C:\bin\claude.exe"),
+        });
+        let t = &mut app.chat.team;
+        t.task = "test".into();
+        t.bus.push(Report {
+            result: Some(Ok("verified lead".into())),
+            ..Default::default()
+        });
+        t.round_start = 1;
+        t.reviewers[4] = true;
+        t.bus.push(Report {
+            agent: 4,
+            review: true,
+            ..Default::default()
+        });
+        let old = t.cancel.clone();
+        t.finish(&old, 1, Err("QA_PROVIDER_LIMIT".into()));
+        assert!(!t.reviewers[4]);
+        drop(app.update_team(Event::Review));
+        assert_eq!(app.chat.team.error, NO_REVIEWER);
+        drop(app.update_team(Event::Reviewer(1, true)));
+        assert!(app.chat.team.error.is_empty());
+        drop(app.update_team(Event::Review));
+        let t = &mut app.chat.team;
+        assert_eq!(t.bus.len(), 3);
+        assert!(t.bus[2].review && t.bus[2].prompt.contains("verified lead"));
+        assert!(!t.bus[2].prompt.contains("QA_PROVIDER_LIMIT"));
+        assert!(t.bus[2].result.as_ref().unwrap().is_err());
+        drop(app.update_team(Event::Manual(1)));
+        assert!(app.runtime.is_none());
+        drop(app.update_team(Event::Finished(old, 1, Ok("late".into()))));
+        assert!(app.chat.team.reports(true).is_empty());
     }
 
     #[test]
@@ -654,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_picker_is_manual_even_when_it_is_the_only_agent() {
+    fn claude_is_manual_and_gemini_is_not_a_team_option() {
         let mut app = App {
             project: Some(PathBuf::from("test")),
             ..App::default()
@@ -665,10 +833,10 @@ mod tests {
             command: exe.into(),
             path: PathBuf::from(r"C:\bin").join(exe),
         };
-        app.discovered_agents = vec![agent("kiro.cmd"), agent("gemini.cmd")];
+        app.discovered_agents = vec![agent("kiro.cmd"), agent("gemini.cmd"), agent("claude.cmd")];
         app.refresh_team();
-        assert!(installed(&app.discovered_agents, 5).is_none());
-        assert_eq!(CLI[app.chat.team.lead], "gemini");
+        assert!(installed(&app.discovered_agents, 4).is_none());
+        assert_eq!(CLI[app.chat.team.lead], "claude");
         app.chat.team.draft = text_editor::Content::with_text("private task");
         drop(app.update_team(Event::Start));
         assert!(app.chat.team.bus[0].result.as_ref().unwrap().is_err());
@@ -681,7 +849,7 @@ mod tests {
         ];
         drop(app.update_team(Event::Clear));
         assert_eq!(CLI[app.chat.team.lead], "agy");
-        assert!((3..6).all(|i| installed(&app.discovered_agents, i).is_some()));
+        assert!((2..CLI.len()).all(|i| installed(&app.discovered_agents, i).is_some()));
     }
 
     #[test]

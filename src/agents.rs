@@ -425,10 +425,6 @@ pub(crate) fn installation(id: &str) -> Option<(&'static str, &'static str)> {
             "https://code.claude.com/docs/en/setup",
         )),
         "codex" => Some(("npm · @openai/codex", "https://github.com/openai/codex")),
-        "gemini" => Some((
-            "npm · @google/gemini-cli",
-            "https://geminicli.com/docs/get-started/installation/",
-        )),
         "opencode" => Some((
             "OpenCode official Windows CLI archive",
             "https://opencode.ai/docs/",
@@ -456,7 +452,7 @@ pub(crate) fn install(id: &str) -> Result<(), String> {
             ]);
             c
         }
-        "codex" | "gemini" => {
+        "codex" => {
             if locate("npm").is_none() {
                 let winget=locate("winget").ok_or("Node.js LTS and npm are required; install Windows App Installer to enable their automatic installation")?;
                 let node = Command::new(winget)
@@ -480,11 +476,7 @@ pub(crate) fn install(id: &str) -> Result<(), String> {
             let npm = locate("npm").ok_or(
                 "Node.js installed but npm is not yet available; restart Kestrel and retry",
             )?;
-            let package = if id == "codex" {
-                "@openai/codex"
-            } else {
-                "@google/gemini-cli"
-            };
+            let package = "@openai/codex";
             let args = vec!["install".into(), "--global".into(), package.into()];
             let (program, args) = program_and_args(&npm, &args);
             let mut c = Command::new(program);
@@ -596,7 +588,6 @@ pub(crate) fn start_named(
     detected: Option<PathBuf>,
 ) -> Result<String, String> {
     let label = match target {
-        "gemini" => "Gemini",
         "codex" => "Codex",
         "claude" => "Claude",
         "opencode" => "OpenCode",
@@ -711,7 +702,6 @@ const CATALOG: &[(&str, &str, &[&str])] = &[
     ("codex", "Codex", &["codex"]),
     ("claude", "Claude", &["claude"]),
     ("opencode", "OpenCode", &["opencode"]),
-    ("gemini", "Gemini", &["gemini"]),
     (
         "antigravity-cli",
         "Antigravity",
@@ -908,12 +898,14 @@ fn npm_agents(package: &Path) -> Vec<DetectedAgent> {
     let Some(name) = data["name"].as_str() else {
         return Vec::new();
     };
+    if name.eq_ignore_ascii_case("@google/gemini-cli") {
+        return Vec::new();
+    }
     let text =
         format!("{} {} {}", name, data["description"], data["keywords"]).to_ascii_lowercase();
     let known = [
         "@anthropic-ai/claude-code",
         "@openai/codex",
-        "@google/gemini-cli",
         "@opencode/cli",
         "opencode-ai",
         "@github/copilot",
@@ -1125,6 +1117,15 @@ pub(crate) fn discover(candidates: Vec<(String, String, String)>) -> Discovery {
 #[cfg(test)]
 mod system_discovery_tests {
     use super::*;
+    #[test]
+    fn gemini_is_not_reintroduced_by_npm_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("package.json"), r#"{"name":"@google/gemini-cli","description":"AI coding agent","bin":{"gemini":"cli.js"}}"#).unwrap();
+        assert!(npm_agents(temp.path()).is_empty());
+        assert!(installation("gemini").is_none());
+        assert!(!CATALOG.iter().any(|entry| entry.0 == "gemini"));
+    }
+
     #[test]
     fn resolves_real_commands_and_reads_npm_bins_without_executing_them() {
         let temp = tempfile::tempdir().unwrap();

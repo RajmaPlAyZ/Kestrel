@@ -17,14 +17,18 @@ Open a trusted project and select **Chat > Team**. You can use Team independentl
 
 - Kestrel scans for installed CLIs on startup and every 30 seconds. Refresh to rescan and hover over an agent to inspect its path. Detection does not verify login.
 - Codex uses its app server. Antigravity and OpenCode use ACP. Kiro CLI requires ACP with explicit untrusted workspace support. Automatic dispatch requires a compatible native executable and a successful session check.
-- Gemini, Claude and script launchers use manual handoff. Other detected tools may be listed as terminal only.
+- Claude and script launchers use manual handoff. Other detected tools may be listed as terminal only.
 - Kestrel never types into a trust or sign-in dialog. If startup cannot be verified, choose **Open in Runtime**, handle any prompts yourself and confirm the agent input is ready. Use **Copy task**, paste and submit it yourself, then **Collect report** after completion.
 
 ### Reading task progress
 
+The main controls stay visible while reports scroll. Use **Agents** to change reviewers and **Latest** to return to the report. Validation warnings clear when you correct the input.
+
+After a failed lead, inspect Changes and choose **Edit task or change lead** to recover the draft. You decide when to run it again. If all reviewers fail, select another reviewer and share the lead report again without repeating the lead task.
+
 - **Checking CLI** and **Starting session** happen before dispatch. The session has 25 seconds to become ready after the CLI checks.
 - **Task sent** means Kestrel wrote to the agent connection. **Turn started** indicates a Codex acknowledgement. **Agent working** and **Receiving response** reflect provider events.
-- After 30 seconds of silence, the report shows time since the last update. Silence alone does not prove a hang. Automatic sessions have a 320-second total limit after startup checks.
+- After 15 seconds without progress, Team shows a countdown. Automatic sessions stop after 60 seconds without meaningful activity. Reviews have a 120-second total limit and lead tasks have a 320-second total limit. Routine usage and session metadata do not reset the idle timer.
 - **Opening Runtime** and **Collecting report** identify manual actions. **Stop tracking** ignores late reports. Manual sessions can keep running. Check Runtime and Changes before resubmitting interrupted work.
 - Codex errors without a thread ID now interrupt the session instead of leaving it waiting for completion.
 

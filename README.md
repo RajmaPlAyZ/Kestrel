@@ -78,7 +78,9 @@ Open a project and select **Chat → Team**. Kestrel scans installed agents at s
 
 Native Antigravity and OpenCode use ACP. Kiro CLI requires ACP with explicit untrusted workspace support. Codex uses its app server and requires an authenticated, idle thread. These sessions use dedicated protocol pipes outside the terminal. Team never answers permission requests. Unknown startup states, authentication requests and incompatible versions stop automatic dispatch. An interrupted turn may already have changed files. Check before retrying.
 
-Gemini, Claude and script wrappers use manual handoff. Select **Open in Runtime**, handle any dialogs yourself, and use **Copy task** to paste the prepared text into the correct Herdr tab once its composer is ready. Submit it yourself. Use **Collect report** when done. Team never pastes or presses Enter in an agent. Other discovered CLIs appear as terminal-only.
+Claude and script wrappers use manual handoff. Select **Open in Runtime**, handle any dialogs yourself, and use **Copy task** to paste the prepared text into the correct Herdr tab once its composer is ready. Submit it yourself. Use **Collect report** when done. Team never pastes or presses Enter in an agent. Other discovered CLIs appear as terminal-only.
+
+Use **Agents** and **Latest** to jump between the roster and the newest report. The main controls stay visible as you scroll. If the lead fails, check Changes first. **Edit task or change lead** restores your draft and waits for you to choose **Run lead**. If every review fails, select another reviewer and share the existing lead report again. For a provider usage limit, switch agents or wait for the provider to restore capacity.
 
 Only complete tagged reports enter the shared bus. Reports stay in memory until you clear the task, change projects or exit. **Stop tracking** ignores late results. Check Runtime for work still running in manual tabs.
 

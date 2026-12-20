@@ -828,7 +828,7 @@ impl App {
                 return Task::perform(
                     async move {
                         let answer=rfd::AsyncMessageDialog::new().set_title("Install AI agent")
-                        .set_description(format!("{selected} is not available. Install it on this computer?\n\nInstaller: {package}\nOfficial source: {source}\n\nThis downloads software and changes your local agent installation. For Codex or Gemini, this also installs Node.js LTS through WinGet (OpenJS.NodeJS.LTS) if npm is missing. Authentication stays in the agent's own terminal. No code is sent by installing."))
+                        .set_description(format!("{selected} is not available. Install it on this computer?\n\nInstaller: {package}\nOfficial source: {source}\n\nThis downloads software and changes your local agent installation. For Codex, this also installs Node.js LTS through WinGet (OpenJS.NodeJS.LTS) if npm is missing. Authentication stays in the agent's own terminal. No code is sent by installing."))
                         .set_buttons(rfd::MessageButtons::YesNo).show().await==rfd::MessageDialogResult::Yes;
                         (selected, answer)
                     },
