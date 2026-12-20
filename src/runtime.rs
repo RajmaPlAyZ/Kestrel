@@ -489,6 +489,7 @@ command = "example-agent"
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeClient {
     exe: PathBuf,
     cwd: String,
@@ -512,7 +513,7 @@ impl RuntimeClient {
         self.request_with_timeout(args, HELPER_TIMEOUT)
     }
 
-    fn request_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
+    fn output(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
         let output = Command::new(&self.exe)
             .creation_flags(NO_WINDOW)
             .current_dir(&self.cwd)
@@ -524,16 +525,6 @@ impl RuntimeClient {
             .args(args)
             .bounded_output(timeout)
             .map_err(|error| error.to_string())?;
-        let parsed = serde_json::from_slice::<Value>(&output.stdout);
-        if let Ok(value) = &parsed
-            && let Some(problem) = value.get("error")
-        {
-            return Err(problem
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("The runtime request failed.")
-                .to_owned());
-        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let message = stderr
@@ -542,10 +533,41 @@ impl RuntimeClient {
                 .unwrap_or("The runtime request failed.");
             return Err(message.replace("herdr", "Kestrel runtime"));
         }
-        if output.stdout.is_empty() {
+        Ok(output.stdout)
+    }
+
+    pub(crate) fn agent_text(&self, name: &str) -> Result<String, String> {
+        let bytes = self.output(
+            &[
+                "agent",
+                "read",
+                name,
+                "--source",
+                "recent-unwrapped",
+                "--lines",
+                "160",
+            ],
+            HELPER_TIMEOUT,
+        )?;
+        String::from_utf8(bytes).map_err(|_| "Invalid terminal output".into())
+    }
+
+    pub(crate) fn request_with_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let bytes = self.output(args, timeout)?;
+        if bytes.is_empty() {
             return Ok(Value::Null);
         }
-        let value = parsed.map_err(|e| e.to_string())?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if let Some(problem) = value.get("error") {
+            return Err(problem["message"]
+                .as_str()
+                .unwrap_or("The runtime request failed.")
+                .to_owned());
+        }
         Ok(value.get("result").cloned().unwrap_or(value))
     }
 

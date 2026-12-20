@@ -68,6 +68,20 @@
 
 ---
 
+## Agent team
+
+Open a project and select **Chat → Team**. Kestrel scans installed agents at startup and every 30 seconds. Refresh to rescan immediately. Hover over a team member to see its resolved executable. The scanner reads PATH, Windows installation metadata, launcher settings and common installation directories without starting the agents. Detection does not establish sign-in.
+
+1. Choose a lead and select **Run lead**. Work only in projects you trust. The CLI may load project configuration, edit files and share data with its provider. Start with a clean working tree.
+2. Inspect the tagged report. Select reviewers and choose **Share report for review**. Reviewers receive the task and lead report and share the working directory. Review-only is a prompt instruction, not enforced isolation.
+3. Check the reports before selecting **Send reviews to lead**. Successful reviews and the task go to a fresh lead session. Inspect Changes before committing.
+
+Native Antigravity and OpenCode use ACP. Kiro CLI requires ACP with explicit untrusted workspace support. Codex uses its app server and requires an authenticated, idle thread. These sessions use dedicated protocol pipes outside the terminal. Team never answers permission requests. Unknown startup states, authentication requests and incompatible versions stop automatic dispatch. An interrupted turn may already have changed files. Check before retrying.
+
+Gemini, Claude and script wrappers use manual handoff. Select **Open in Runtime**, handle any dialogs yourself, and use **Copy task** to paste the prepared text into the correct Herdr tab once its composer is ready. Submit it yourself. Use **Collect report** when done. Team never pastes or presses Enter in an agent. Other discovered CLIs appear as terminal-only.
+
+Only complete tagged reports enter the shared bus. Reports stay in memory until you clear the task, change projects or exit. **Stop tracking** ignores late results. Check Runtime for work still running in manual tabs.
+
 ## ChatGPT and OpenRouter
 
 Open **Chat** in the activity rail. With a project open it replaces Explorer. Without a project it occupies the whole workspace.

@@ -486,6 +486,74 @@ pub async fn logout() -> Result<(Status, bool)> {
     drop(s);
     Ok((status()?, ok))
 }
+pub const ROUTER: &str = "OpenRouter";
+fn history_dir(s: &Store, identity: &str) -> PathBuf {
+    s.path
+        .with_file_name("history")
+        .join(B64.encode(Sha256::digest(identity.as_bytes())))
+}
+pub fn router_status() -> Result<Status> {
+    let s = Store::open()?;
+    Ok(Status {
+        active: s.v.router.as_ref().map(|_| ROUTER.into()),
+        history: s.v.router.as_ref().map(|key| history_dir(&s, key)),
+        accounts: vec![],
+    })
+}
+pub fn router_logout() -> Result<(Status, bool)> {
+    let mut s = Store::open()?;
+    s.v.router = None;
+    s.save()?;
+    Ok((Status::default(), false))
+}
+pub async fn router_login() -> Result<Status> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let (state, verifier) = (random()?, random()?);
+    let mut url = Url::parse("https://openrouter.ai/auth").unwrap();
+    url.query_pairs_mut().extend_pairs([
+        (
+            "callback_url",
+            format!("http://localhost:{port}/auth/callback"),
+        ),
+        ("state", state.clone()),
+        ("key_label", "Kestrel".into()),
+        (
+            "code_challenge",
+            B64.encode(Sha256::digest(verifier.as_bytes())),
+        ),
+        ("code_challenge_method", "S256".into()),
+    ]);
+    open::that_detached(url.as_str()).map_err(|_| "Cannot open the system browser.")?;
+    let (code, _) = timeout(
+        Duration::from_secs(300),
+        listen(listener, &state, Some(ROUTER)),
+    )
+    .await
+    .map_err(|_| "OpenRouter sign-in timed out.")??;
+    let res=http()?.post("https://openrouter.ai/api/v1/auth/keys")
+        .json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"}))
+        .send().await.map_err(|_|"Cannot reach OpenRouter.")?;
+    if !res.status().is_success() {
+        return Err(format!(
+            "OpenRouter authorization failed ({}).",
+            res.status()
+        ));
+    }
+    let data: serde_json::Value = res.json().await.map_err(|_| "Invalid OpenRouter grant.")?;
+    let key = data["key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .ok_or("OpenRouter returned no key.")?;
+    let mut s = Store::open()?;
+    s.v.router = Some(key.into());
+    s.save()?;
+    drop(s);
+    router_status()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,71 +623,4 @@ mod tests {
                 );
             });
     }
-}
-pub const ROUTER: &str = "OpenRouter";
-fn history_dir(s: &Store, identity: &str) -> PathBuf {
-    s.path
-        .with_file_name("history")
-        .join(B64.encode(Sha256::digest(identity.as_bytes())))
-}
-pub fn router_status() -> Result<Status> {
-    let s = Store::open()?;
-    Ok(Status {
-        active: s.v.router.as_ref().map(|_| ROUTER.into()),
-        history: s.v.router.as_ref().map(|key| history_dir(&s, key)),
-        accounts: vec![],
-    })
-}
-pub fn router_logout() -> Result<(Status, bool)> {
-    let mut s = Store::open()?;
-    s.v.router = None;
-    s.save()?;
-    Ok((Status::default(), false))
-}
-pub async fn router_login() -> Result<Status> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (state, verifier) = (random()?, random()?);
-    let mut url = Url::parse("https://openrouter.ai/auth").unwrap();
-    url.query_pairs_mut().extend_pairs([
-        (
-            "callback_url",
-            format!("http://localhost:{port}/auth/callback"),
-        ),
-        ("state", state.clone()),
-        ("key_label", "Kestrel".into()),
-        (
-            "code_challenge",
-            B64.encode(Sha256::digest(verifier.as_bytes())),
-        ),
-        ("code_challenge_method", "S256".into()),
-    ]);
-    open::that_detached(url.as_str()).map_err(|_| "Cannot open the system browser.")?;
-    let (code, _) = timeout(
-        Duration::from_secs(300),
-        listen(listener, &state, Some(ROUTER)),
-    )
-    .await
-    .map_err(|_| "OpenRouter sign-in timed out.")??;
-    let res=http()?.post("https://openrouter.ai/api/v1/auth/keys")
-        .json(&serde_json::json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"}))
-        .send().await.map_err(|_|"Cannot reach OpenRouter.")?;
-    if !res.status().is_success() {
-        return Err(format!(
-            "OpenRouter authorization failed ({}).",
-            res.status()
-        ));
-    }
-    let data: serde_json::Value = res.json().await.map_err(|_| "Invalid OpenRouter grant.")?;
-    let key = data["key"]
-        .as_str()
-        .filter(|k| !k.is_empty())
-        .ok_or("OpenRouter returned no key.")?;
-    let mut s = Store::open()?;
-    s.v.router = Some(key.into());
-    s.save()?;
-    drop(s);
-    router_status()
 }

@@ -810,6 +810,7 @@ impl App {
                 self.scanning_agents = false;
                 self.agent_paths = discovery.paths;
                 self.discovered_agents = discovery.found;
+                self.refresh_team();
             }
             Message::InstallAgent(id) => {
                 if self.installing_agent.is_some() {
@@ -4791,9 +4792,11 @@ mod tests {
         let moved = destination.join("after.txt");
         fs::create_dir(&destination).unwrap();
         fs::write(&source, "saved").unwrap();
-        let mut app = App::default();
-        app.project = Some(root.clone());
-        app.tree = project::Tree::open(&root).unwrap();
+        let mut app = App {
+            project: Some(root.clone()),
+            tree: project::Tree::open(&root).unwrap(),
+            ..App::default()
+        };
         drop(app.update(Message::OpenFile(source.clone())));
         drop(app.update(Message::Edit(
             text_editor::Action::Edit(text_editor::Edit::Insert('x')),

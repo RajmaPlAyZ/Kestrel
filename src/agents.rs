@@ -111,6 +111,9 @@ pub(crate) fn locate(executable: &str) -> Option<PathBuf> {
         ("USERPROFILE", r"scoop\shims"),
         ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
         ("LOCALAPPDATA", r"Microsoft\WindowsApps"),
+        ("LOCALAPPDATA", r"agy\bin"),
+        ("LOCALAPPDATA", r"Kiro-Cli"),
+        ("USERPROFILE", r".opencode\bin"),
         ("LOCALAPPDATA", r"Programs\OpenCode"),
         ("LOCALAPPDATA", r"opencode"),
         ("ProgramFiles", "nodejs"),
@@ -351,25 +354,12 @@ impl Launch {
             )
         })?;
         let mut args = self.args;
-        // The Store app ships the CLI without the separate daemon package.
-        if path.ends_with(r"app/resources/codex.exe")
-            && path.components().any(|part| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .starts_with("OpenAI.Codex_")
-            })
-            && !args
-                .iter()
-                .any(|a| matches!(a.as_str(), "--no-daemon" | "login" | "--remote"))
+        if !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--no-daemon" | "login" | "--remote"))
+            && needs_no_daemon(&path)
         {
-            use crate::process::CommandOutput;
-            if Command::new(&path)
-                .arg("--help")
-                .bounded_output(std::time::Duration::from_secs(2))
-                .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-daemon"))
-            {
-                args.insert(0, "--no-daemon".into());
-            }
+            args.insert(0, "--no-daemon".into());
         }
         if args.iter().any(|arg| {
             arg.chars()
@@ -579,21 +569,54 @@ mod discovery_tests {
     }
 }
 
+// The Store app ships the CLI without the separate daemon package.
+fn needs_no_daemon(path: &Path) -> bool {
+    use crate::process::CommandOutput;
+    path.ends_with(r"app/resources/codex.exe")
+        && path
+            .components()
+            .any(|p| p.as_os_str().to_string_lossy().starts_with("OpenAI.Codex_"))
+        && Command::new(path)
+            .arg("--help")
+            .bounded_output(std::time::Duration::from_secs(2))
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("--no-daemon"))
+}
+
 /// Starts a supported agent inside a new Runtime tab through the socket API.
 pub(crate) fn launch_managed(
     client: &crate::runtime::RuntimeClient,
     target: &str,
 ) -> Result<(), String> {
+    start_named(client, target, None).map(drop)
+}
+
+pub(crate) fn start_named(
+    client: &crate::runtime::RuntimeClient,
+    target: &str,
+    detected: Option<PathBuf>,
+) -> Result<String, String> {
     let label = match target {
+        "gemini" => "Gemini",
         "codex" => "Codex",
         "claude" => "Claude",
         "opencode" => "OpenCode",
         "agy" => "Antigravity",
+        "kiro-cli" => "Kiro CLI",
         _ => return Err("That agent has no native Runtime integration.".into()),
     };
-    let executable = locate(target).ok_or_else(|| {
-        format!("{label} was not found. Install its CLI or configure a launcher.")
-    })?;
+    let manual_handoff = detected.is_some();
+    let executable = detected
+        .or_else(|| locate(target))
+        .filter(|p| {
+            p.is_absolute()
+                && p.is_file()
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(target))
+        })
+        .ok_or_else(|| {
+            format!("{label} was not found. Install its CLI or configure a launcher.")
+        })?;
     let path = env::var_os("PATH").unwrap_or_default();
     let directories = executable
         .parent()
@@ -647,8 +670,27 @@ pub(crate) fn launch_managed(
     if target == "opencode" && open_code_major(&executable, Path::new(client.cwd()))? >= 2 {
         args.extend(["--", "--standalone"]);
     }
-    client.request(&args)?;
-    Ok(())
+    if target == "codex" && needs_no_daemon(&executable) {
+        args.extend(["--", "--no-daemon"]);
+        if manual_handoff {
+            args.push("--no-alt-screen")
+        }
+    }
+    if let Err(error) = client.request(&args) {
+        // Herdr can report a blocked launch after opening the trust picker.
+        // Keep this exact named pane for read-only collection after manual input.
+        if !manual_handoff
+            || !client.request(&["agent", "get", &name]).is_ok_and(|state| {
+                let agent = &state["agent"];
+                agent["name"] == name
+                    && agent["pane_id"] == pane
+                    && agent["agent_status"] == "blocked"
+            })
+        {
+            return Err(error);
+        }
+    }
+    Ok(name)
 }
 
 #[derive(Debug, Clone)]
@@ -709,6 +751,9 @@ fn discovery_dirs() -> Vec<PathBuf> {
         ("ProgramData", r"chocolatey\bin"),
         ("LOCALAPPDATA", r"Microsoft\WinGet\Links"),
         ("LOCALAPPDATA", r"Microsoft\WindowsApps"),
+        ("LOCALAPPDATA", r"agy\bin"),
+        ("LOCALAPPDATA", r"Kiro-Cli"),
+        ("USERPROFILE", r".opencode\bin"),
         ("LOCALAPPDATA", r"Programs\OpenCode"),
         ("LOCALAPPDATA", "opencode"),
         ("ProgramFiles", "nodejs"),
@@ -778,6 +823,12 @@ fn command_in(executable: &str, dirs: &[PathBuf], apps: &[PathBuf]) -> Option<Pa
         return None;
     }
     for dir in dirs.iter().filter(|d| d.is_absolute()) {
+        if executable == "opencode" && dir.join("opencode.cmd").is_file() {
+            let native = dir.join(r"node_modules\@opencode\cli\bin\opencode.exe");
+            if native.is_file() {
+                return Some(native);
+            }
+        }
         let found = if path.extension().is_some() {
             let p = dir.join(path);
             p.is_file().then_some(p)
@@ -981,10 +1032,17 @@ pub(crate) fn discover(candidates: Vec<(String, String, String)>) -> Discovery {
     let mut commands = std::collections::HashSet::new();
     let mut families = std::collections::HashSet::new();
     for (id, name, executable) in &candidates {
-        let path = command_in(executable, &dirs, &apps).or_else(|| locate(executable));
+        let path = command_in(executable, &dirs, &apps)
+            .or_else(|| locate(executable))
+            .or_else(|| {
+                (executable == "antigravity-cli")
+                    .then(|| command_in("agy", &dirs, &apps))
+                    .flatten()
+            });
         result.paths.insert(id.clone(), path.clone());
         if let Some(path) = path {
-            let command = if Path::new(executable).is_absolute() {
+            let command = if Path::new(executable).is_absolute() || executable == "antigravity-cli"
+            {
                 path.file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()

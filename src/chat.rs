@@ -1,6 +1,7 @@
 mod auth;
 mod client;
 mod history;
+mod team;
 use super::*;
 use Message::Chat;
 use client::{Event, File, Model, Turn};
@@ -44,6 +45,7 @@ pub(super) enum Manage {
     Delete,
 }
 pub(super) struct State {
+    team: team::Team,
     manage: Option<(usize, Manage)>,
     search: String,
     pub width: f32,
@@ -66,6 +68,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            team: Default::default(),
             width: 422.,
             manage: None,
             search: String::new(),
@@ -95,9 +98,13 @@ impl State {
         &mut self.threads[self.current]
     }
     pub fn has_drafts(&self) -> bool {
-        self.threads.iter().any(Conversation::can_send)
+        self.team.has_draft() || self.threads.iter().any(Conversation::can_send)
     }
     pub fn reset_sessions(&mut self) {
+        self.team = Default::default();
+        self.reset_account();
+    }
+    fn reset_account(&mut self) {
         self.stop();
         self.manage = None;
         self.search.clear();
@@ -141,6 +148,7 @@ impl State {
 }
 #[derive(Debug, Clone)]
 pub(super) enum Action {
+    Team(team::Event),
     Open,
     Close,
     New,
@@ -216,6 +224,9 @@ impl App {
                 return self.open_terminal_link(&url);
             }
             return Task::none();
+        }
+        if let Team(event) = action {
+            return self.update_team(event);
         }
         let s = &mut self.chat;
         if matches!(action, New | Select(_)) && s.busy == Some("Responding…") {
@@ -314,12 +325,12 @@ impl App {
                 s.expanded = !s.expanded
             }
             Provider(value) if value != router => {
-                if s.has_drafts() {
+                if s.threads.iter().any(Conversation::can_send) {
                     s.error = "Send or clear pending drafts before switching providers.".into();
                     return Task::none();
                 }
                 let expanded = s.expanded;
-                s.reset_sessions();
+                s.reset_account();
                 s.expanded = expanded;
                 s.router = value;
                 s.account = auth::Status::default();
@@ -402,7 +413,7 @@ impl App {
                         if s.account.history != status.history || s.account.active != status.active
                         {
                             let expanded = s.expanded;
-                            s.reset_sessions();
+                            s.reset_account();
                             s.expanded = expanded;
                             s.models.clear();
                             s.model = None;
@@ -639,6 +650,32 @@ impl App {
     }
 }
 
+const HEADING: Font = Font {
+    weight: iced::font::Weight::Semibold,
+    ..Font::with_name("Segoe UI")
+};
+
+fn chat_tab(label: &'static str, action: Action, active: bool) -> Element<'static, Message> {
+    button(text(label).size(13).font(HEADING).center().width(Fill))
+        .padding([7, 2])
+        .width(iced::Length::FillPortion(match label {
+            "OpenRouter" => 39,
+            "Team" => 27,
+            _ => 34,
+        }))
+        .style(move |_, st| button::Style {
+            text_color: color(if active {
+                palette::TEXT
+            } else {
+                palette::SECONDARY
+            }),
+            border: iced::border::rounded(8),
+            ..control_style(st, active)
+        })
+        .on_press(Chat(action))
+        .into()
+}
+
 fn attachment(file: &File, i: Option<usize>, width: f32) -> Element<'static, Message> {
     let art = entry_icon(&file.name, false);
     let name = editor::compact_label(&file.name, (width - 155.).max(72.), 13.);
@@ -665,7 +702,7 @@ impl App {
     fn composer(&self, width: f32) -> Element<'_, Message> {
         let s = &self.chat;
         let thread = s.thread();
-        let mut body = column![].spacing(6);
+        let mut body = column![].spacing(8);
         if !thread.files.is_empty() {
             let mut files = column![].spacing(4);
             for (i, f) in thread.files.iter().enumerate() {
@@ -685,9 +722,15 @@ impl App {
         }
         let input = text_editor(&thread.draft)
             .id("chat-input")
-            .height(if width > 450. { 76 } else { 66 })
-            .padding(9)
-            .size(15)
+            .height(if self.window_size.height < 620. {
+                52
+            } else if width > 450. {
+                82
+            } else {
+                66
+            })
+            .padding([7, 6])
+            .size(if width > 450. { 16 } else { 15 })
             .placeholder("Ask a question or describe a task…")
             .on_action(|e| Chat(Action::Edit(e)))
             .key_binding(binding)
@@ -695,7 +738,7 @@ impl App {
                 background: iced::Background::Color(iced::Color::TRANSPARENT),
                 border: iced::border::rounded(6),
                 value: color(palette::TEXT),
-                placeholder: color(palette::SECONDARY),
+                placeholder: color(0xabc6d9),
                 ..text_editor::default(theme, status)
             });
         let label = thread
@@ -704,7 +747,7 @@ impl App {
             .map(|p| {
                 editor::compact_label(
                     &p.file_name().unwrap_or_default().to_string_lossy(),
-                    (width - 175.).min(160.),
+                    (width - 164.).clamp(54., 180.),
                     13.,
                 )
             })
@@ -718,7 +761,12 @@ impl App {
                     "Clear workspace",
                     Chat(Action::Workspace(None)),
                 ))
-                .push(icon_label("list", "Attach list", Chat(Action::ShareList)));
+                .push(space::horizontal());
+            if width < 320. {
+                context = context.push(icon_button("list", "Attach list", Chat(Action::ShareList)));
+            } else {
+                context = context.push(icon_label("list", "Attach list", Chat(Action::ShareList)));
+            }
         }
         let mut actions = row![icon_button(
             "attach_file",
@@ -734,12 +782,6 @@ impl App {
                 Chat(Action::Editor),
             ))
         }
-        let roomy = width >= 640.;
-        if roomy {
-            actions = actions
-                .push(text("│").color(color(palette::BORDER)))
-                .push(std::mem::replace(&mut context, row![]))
-        }
         actions = actions.push(space::horizontal());
         if let Some(model) = &s.model {
             actions = actions.push(
@@ -748,56 +790,85 @@ impl App {
                 })
                 .text_size(13)
                 .style(|theme, status| pick_list::Style {
-                    background: iced::Color::TRANSPARENT.into(),
-                    border: iced::border::rounded(8),
+                    background: color(palette::FIELD).into(),
+                    text_color: color(palette::TEXT),
+                    handle_color: color(palette::ACCENT),
+                    border: iced::border::rounded(9),
                     ..pick_list::default(theme, status)
                 })
-                .width(if roomy {
-                    175.
-                } else {
-                    (width - 145.).clamp(90., 212.)
-                })
+                .width(
+                    (width
+                        - if s.busy == Some("Responding…") {
+                            174.
+                        } else {
+                            142.
+                        })
+                    .clamp(78., 220.),
+                )
                 .padding(7),
             )
         }
         if s.busy == Some("Responding…") {
             actions = actions.push(icon_label("stop", "Stop", Chat(Action::Stop)))
         } else {
+            let ready = s.busy.is_none() && s.model.is_some() && thread.can_send();
             actions = actions.push(
-                button(row![icon("arrow_upward", 18)])
-                    .padding(8)
-                    .style(|_, st| button::Style {
-                        border: iced::border::rounded(22),
-                        ..control_style(st, true)
-                    })
-                    .on_press_maybe(
-                        (s.busy.is_none() && s.model.is_some() && thread.can_send())
-                            .then_some(Chat(Action::Send)),
+                button(row![icon("arrow_upward", 18).color(color(if ready {
+                    palette::FIELD
+                } else {
+                    palette::SECONDARY
+                }))])
+                .padding(8)
+                .style(|_, st| button::Style {
+                    border: iced::border::rounded(22),
+                    background: Some(
+                        color(match st {
+                            button::Status::Disabled => 0x21465c,
+                            button::Status::Hovered => 0xb6e7ff,
+                            _ => 0x82d4ff,
+                        })
+                        .into(),
                     ),
+
+                    ..control_style(st, true)
+                })
+                .on_press_maybe(ready.then_some(Chat(Action::Send))),
             )
         }
         if thread.workspace.is_some() && thread.files.is_empty() {
-            body = body.push(
-                iced::widget::checkbox(!thread.exclude_code)
-                    .label("Share code from workspace")
-                    .size(14)
-                    .text_size(12)
-                    .spacing(6)
-                    .on_toggle(|on| Chat(Action::ShareCode(on))),
-            );
+            let share = iced::widget::checkbox(!thread.exclude_code)
+                .label("Share code from workspace")
+                .size(14)
+                .text_size(12)
+                .spacing(6)
+                .on_toggle(|on| Chat(Action::ShareCode(on)));
+            if width >= 610. {
+                context = context.push(share).spacing(5);
+                body = body.push(context);
+            } else {
+                body = body.push(context).push(share);
+            }
+        } else {
+            body = body.push(context);
         }
-        if !roomy {
-            body = body.push(context)
-        }
+        body = body.push(
+            container(space::horizontal())
+                .height(1)
+                .style(|_| surface(palette::BORDER)),
+        );
         container(body.push(input).push(actions))
-            .padding(9)
-            .style(|_| {
+            .padding(if width > 420. { 14 } else { 10 })
+            .style(move |_| {
                 container::Style::default()
-                    .background(color(0x103951).scale_alpha(0.76))
+                    .background(color(0x0b3045).scale_alpha(0.96))
                     .border(
-                        iced::border::rounded(20)
+                        iced::border::rounded(if width > 420. { 20 } else { 15 })
                             .width(1)
-                            .color(color(palette::BORDER)),
+                            .color(color(if thread.can_send() {
+                                palette::ACCENT
+                            } else {
+                                0x49758e
+                            })),
                     )
             })
             .width(Fill)
@@ -827,6 +898,7 @@ impl App {
                 if !heading {
                     list = list.push(
                         text(if pinned { "Pinned" } else { "Recent chats" })
+                            .font(HEADING)
                             .size(13)
                             .color(color(palette::SECONDARY)),
                     );
@@ -926,8 +998,7 @@ impl App {
                             text("Permanently delete this chat?").size(13),
                             row![
                                 quiet("Cancel", Chat(Action::CancelOptions)),
-                                quiet("Delete", Chat(Action::ConfirmDelete))
-                                    .style(|theme, st| button::danger(theme, st))
+                                quiet("Delete", Chat(Action::ConfirmDelete)).style(button::danger)
                             ]
                         ]
                         .spacing(6)
@@ -956,7 +1027,18 @@ impl App {
         column![
             text_input("Search chats", &s.search)
                 .size(13)
-                .padding(7)
+                .padding(9)
+                .style(|theme, status| text_input::Style {
+                    placeholder: color(palette::SECONDARY),
+                    border: iced::border::rounded(9).width(1).color(color(
+                        if matches!(status, text_input::Status::Focused { .. }) {
+                            palette::ACCENT
+                        } else {
+                            palette::BORDER
+                        }
+                    )),
+                    ..text_input::default(theme, status)
+                })
                 .on_input(|v| Chat(Action::Search(v))),
             scrollable(list)
                 .height(Fill)
@@ -970,23 +1052,32 @@ impl App {
 
     pub(super) fn chat_view(&self, full: bool) -> Element<'_, Message> {
         let s = &self.chat;
+        if s.team.open {
+            return self.team_view(full);
+        }
         let thread = s.thread();
-        let wide = full && self.window_size.width >= 820.;
+        let connected = s.account.active.is_some();
+        let wide = full && connected && self.window_size.width >= 900.;
         let width = if full {
-            (self.window_size.width - if wide { 350. } else { 108. }).min(820.)
+            (self.window_size.width - if wide { 354. } else { 108. }).min(768.)
         } else {
             self.sidebar_width - 24.
         };
         let provider = if s.router { auth::ROUTER } else { "ChatGPT" };
-        let providers = row![
-            quiet("ChatGPT", Chat(Action::Provider(false)))
-                .style(move |_, st| control_style(st, !s.router)),
-            quiet("OpenRouter", Chat(Action::Provider(true)))
-                .style(move |_, st| control_style(st, s.router))
+        let mut providers = row![
+            chat_tab("ChatGPT", Action::Provider(false), !s.router),
+            chat_tab("OpenRouter", Action::Provider(true), s.router)
         ]
-        .spacing(4);
-        let connected = s.account.active.is_some();
-        let mut rail = column![].spacing(10).width(230).height(Fill).padding(14);
+        .spacing(3);
+        if self.project.is_some() {
+            providers = providers.push(chat_tab("Team", Action::Team(team::Event::Toggle), false))
+        }
+        let providers = container(providers)
+            .padding(3)
+            .width(Fill)
+            .max_width(324)
+            .style(|_| surface(palette::FIELD).border(iced::border::rounded(10)));
+        let mut rail = column![].spacing(10).width(246).height(Fill).padding(14);
         let mut header = row![].spacing(3).align_y(iced::Center);
         if wide && connected {
             rail = rail
@@ -998,7 +1089,10 @@ impl App {
                 )
                 .push(
                     row![
-                        text("Workspaces").size(13).color(color(palette::SECONDARY)),
+                        text("Workspaces")
+                            .font(HEADING)
+                            .size(13)
+                            .color(color(palette::SECONDARY)),
                         space::horizontal(),
                         icon_button(
                             "create_new_folder",
@@ -1025,13 +1119,27 @@ impl App {
             }
             rail = rail
                 .push(iced::widget::rule::horizontal(1))
-                .push(self.chat_list(198.));
+                .push(self.chat_list(212.));
             header = header
-                .push(text(editor::compact_label(&thread.title(), width - 144., 17.)).size(17))
+                .push(
+                    text(editor::compact_label(&thread.title(), width - 96., 17.))
+                        .font(HEADING)
+                        .size(17),
+                )
                 .push(space::horizontal());
         } else {
-            header = header.push(text("Chat").size(17)).push(space::horizontal());
-            if connected {
+            header = header
+                .push(text("Chat").font(HEADING).size(18))
+                .push(space::horizontal());
+            if connected && width < 360. {
+                header = header
+                    .push(icon_button("add", "New chat", Chat(Action::New)))
+                    .push(icon_button(
+                        if s.history { "arrow_back" } else { "history" },
+                        if s.history { "Back" } else { "History" },
+                        Chat(Action::History),
+                    ));
+            } else if connected {
                 header = header
                     .push(icon_label("add", "New", Chat(Action::New)))
                     .push(icon_label(
@@ -1048,7 +1156,11 @@ impl App {
                 } else {
                     "fullscreen"
                 },
-                "Toggle full screen",
+                if full {
+                    "Return to sidebar"
+                } else {
+                    "Expand chat"
+                },
                 Chat(Action::Expand),
             ));
         }
@@ -1058,7 +1170,7 @@ impl App {
             .spacing(10)
             .width(Fill)
             .height(Fill);
-        let mut account = column![providers].spacing(6);
+        let mut account = column![container(providers).center_x(Fill)].spacing(8);
         if let Some(email) = &s.account.active {
             account = account.push(
                 row![
@@ -1126,12 +1238,11 @@ impl App {
                 if thread.turns.is_empty() {
                     if full && self.window_size.height > 560. && thread.files.is_empty() {
                         let mut welcome = column![
-                            icon("chat_bubble_outline", 28).color(color(palette::ACCENT)),
-                            text("What are you working on?").size(if width >= 525. {
-                                30
-                            } else {
-                                20
-                            }),
+                            image(self.logo.clone()).width(46).height(46),
+                            text("What are you working on?")
+                                .font(HEADING)
+                                .center()
+                                .size(if width >= 525. { 32 } else { 20 }),
                             self.composer(width)
                         ]
                         .align_x(iced::Center)
@@ -1174,18 +1285,26 @@ impl App {
                     } else {
                         pane = pane
                             .push(
-                                container(text("What are you working on?").size(19))
-                                    .center_x(Fill)
-                                    .center_y(Fill),
+                                container(
+                                    text("What are you working on?")
+                                        .font(HEADING)
+                                        .center()
+                                        .size(19),
+                                )
+                                .center_x(Fill)
+                                .center_y(Fill),
                             )
                             .push(self.composer(width))
                     }
                 } else {
-                    let mut msgs = column![].spacing(16).padding([4, 10]).width(Fill);
+                    let mut msgs = column![]
+                        .spacing(if full { 22 } else { 14 })
+                        .padding([6, 8])
+                        .width(Fill);
                     for (i, turn) in thread.turns.iter().enumerate() {
                         let mut user = column![].spacing(5);
                         for f in &turn.files {
-                            user = user.push(attachment(f, None, width - 32.));
+                            user = user.push(attachment(f, None, width * 0.82 - 28.));
                         }
                         if !turn.prompt.is_empty() {
                             user = user.push(
@@ -1195,18 +1314,22 @@ impl App {
                             )
                         }
                         msgs = msgs.push(
-                            container(
-                                container(user)
-                                    .padding(12)
-                                    .max_width(width * 0.82)
-                                    .style(|_| surface(0x124e80).border(iced::border::rounded(16))),
-                            )
+                            container(container(user).padding(12).max_width(width * 0.82).style(
+                                |_| {
+                                    surface(0x10507b).border(iced::border::rounded(
+                                        iced::border::radius(16).bottom_right(5),
+                                    ))
+                                },
+                            ))
                             .align_right(Fill),
                         );
                         if !turn.reply.is_empty() {
                             let mut reply = column!(
                                 row![
-                                    text(provider).size(14).color(color(palette::ACCENT)),
+                                    text(provider)
+                                        .font(HEADING)
+                                        .size(14)
+                                        .color(color(palette::ACCENT)),
                                     space::horizontal(),
                                     icon_label("content_copy", "Copy", Chat(Action::Copy(i)))
                                 ]
@@ -1225,12 +1348,7 @@ impl App {
                                         .map(|link| Chat(Action::Link(link))),
                                 )
                             }
-                            msgs =
-                                msgs.push(container(reply).padding(14).width(Fill).style(|_| {
-                                    container::Style::default()
-                                        .background(color(palette::SIDEBAR).scale_alpha(0.62))
-                                        .border(iced::border::rounded(16))
-                                }));
+                            msgs = msgs.push(container(reply).padding([4, 4]).width(Fill));
                         } else if s.busy.is_none()
                             && i + 1 == thread.turns.len()
                             && !thread.can_send()
@@ -1252,7 +1370,7 @@ impl App {
                 }
             }
         } else {
-            let mut sign=column![image(self.logo.clone()).width(50).height(50),text(format!("Chat with {provider}")).size(if full{30}else{21}),
+            let mut sign=column![image(self.logo.clone()).width(50).height(50),text(format!("Chat with {provider}")).font(HEADING).size(if full{30}else{21}),
  text(if s.router{"Approve a key in your browser. Model usage is billed to your OpenRouter account."}else{"Use your ChatGPT plan in Kestrel. Your web chats stay in ChatGPT."}).size(14).color(color(palette::SECONDARY)).center().width(Fill)].align_x(iced::Center).spacing(16);
             if s.busy.is_none() {
                 for (i, label) in s.account.accounts.iter().enumerate() {
@@ -1289,7 +1407,7 @@ impl App {
                 .center_y(Fill),
             )
         }
-        let center = container(container(pane).max_width(862))
+        let center = container(container(pane).max_width(808))
             .center_x(Fill)
             .height(Fill);
         if wide && connected {
