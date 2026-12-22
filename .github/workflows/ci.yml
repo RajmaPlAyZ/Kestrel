@@ -6,7 +6,8 @@ permissions:
   contents: read
 jobs:
   windows:
-    runs-on: windows-latest
+    # Zig 0.16 needs the VS 2022 C++ headers for libghostty-vt.
+    runs-on: windows-2022
     timeout-minutes: 90
     env:
       RUSTFLAGS: -C target-feature=+crt-static
